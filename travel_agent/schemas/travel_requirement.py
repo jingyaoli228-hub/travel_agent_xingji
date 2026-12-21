@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 Pace = str  # "特种兵" | "平衡" | "松弛"
 Interest = str  # "购物" | "美食" | "人文" | "自然" | "摄影"
@@ -25,9 +25,6 @@ INTEREST_OPTIONS = ["购物", "美食", "人文", "自然", "摄影"]
 REQUIRED_FIELDS = [
     "destination",
     "trip_length_known",  # derived: start_date+end_date OR duration_days
-    "num_travelers",
-    "budget",
-    "pace",
 ]
 
 OPTIONAL_FIELDS = [
@@ -39,6 +36,10 @@ OPTIONAL_FIELDS = [
     "wake_up_time",
     "latest_return_time",
     "special_needs",
+    "num_travelers",
+    "budget",
+    "budget_tier",
+    "pace",
 ]
 
 
@@ -54,6 +55,7 @@ class TravelRequirement(BaseModel):
 
     num_travelers: Optional[int] = Field(default=None, description="出行人数")
     budget: Optional[float] = Field(default=None, description="预算总额")
+    budget_tier: Optional[str] = Field(default=None, description="住宿预算档：budget/mid/upscale/luxury")
     budget_currency: str = Field(default="CNY", description="预算币种")
 
     passport_country: Optional[str] = Field(default=None, description="护照国家")
@@ -72,11 +74,28 @@ class TravelRequirement(BaseModel):
 
     daily_attraction_count: Optional[int] = Field(default=None, description="每日希望景点数量")
     wake_up_time: Optional[str] = Field(default=None, description="起床时间 HH:MM")
+    arrival_time: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    departure_time: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    arrival_mode: Optional[str] = None
+    departure_mode: Optional[str] = None
     latest_return_time: Optional[str] = Field(default=None, description="最晚返回酒店时间 HH:MM")
 
     special_needs: Optional[str] = Field(default=None, description="老人/儿童等特殊需求说明")
 
     confirmed: bool = Field(default=False, description="用户是否已确认该需求")
+
+    @field_validator("budget_tier", mode="before")
+    @classmethod
+    def normalize_budget_tier(cls, value: object) -> str | None:
+        if value in (None, ""):
+            return None
+        key = str(value).strip().lower()
+        return {
+            "budget": "budget", "经济": "budget", "经济型": "budget", "低": "budget",
+            "mid": "mid", "舒适": "mid", "中档": "mid", "中等": "mid",
+            "upscale": "upscale", "高端": "upscale", "豪华": "upscale", "高": "upscale",
+            "luxury": "luxury", "顶奢": "luxury", "奢华": "luxury",
+        }.get(key)
 
     # -- Stage-2: richer experience understanding + complex-destination handling --
     experience_preferences: List[str] = Field(
@@ -122,6 +141,10 @@ class TravelRequirement(BaseModel):
         """
         if not self.interests:
             self.interests = ["美食"]
+        if self.num_travelers is None:
+            self.num_travelers = 2
+        if self.budget_tier is None:
+            self.budget_tier = "mid"
         if self.pace is None:
             self.pace = "平衡"
         if self.daily_attraction_count is None:

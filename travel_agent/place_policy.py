@@ -15,6 +15,9 @@ def city_scope(region):
 
 def permitted(req, item):
     name = item.get("name") or ""
+    if item.get("type") != "food" and re.search(r"咖啡|coffee|caf[eé]", name, re.I):
+        if not any(x and x in name for x in req.requested_places):
+            return False
     if "博物馆" in req.excluded_places and re.search(
         "博物馆|博物院|museum", " ".join(str(item.get(k) or "") for k in ("name", "category", "type", "types")), re.I
     ):

@@ -44,6 +44,8 @@ Page({
     wakes: WAKE_OPTIONS.map(item => ({ ...item, selected: item.label === '正常' })),
     mustGo: '', avoid: '', profileHint: '', requirement: {},
     cityInput: '', daysInput: '', travelersInput: '', budgetTier: 'mid', wantSelfSelect: false,
+    travelModes: ['暂不确定', '飞机', '火车', '预计时间'],
+    legs: [{label:'首日到达', mode:0, time:''}, {label:'末日离开', mode:0, time:''}],
     progressText: '正在理解需求…', progressStep: 0, daySkeletons: [],
     candidates: [], selectedCount: 0, capacity: 0, overflow: 0,
     mealTypes: ['本地菜'], mealOptions: ['本地菜','面食','清淡','素食','火锅','咖啡简餐','随便'].map(label => ({ label, selected: label === '本地菜' })),
@@ -92,6 +94,14 @@ Page({
   onMustInput(event) { this.setData({ mustGo: event.detail.value }) },
   onAvoidInput(event) { this.setData({ avoid: event.detail.value }) },
   onCityInput(event) { this.setData({ cityInput: event.detail.value }) },
+  changeLeg(event) {
+    const {index, field} = event.currentTarget.dataset
+    const legs = this.data.legs.map((leg, i) => {
+      if (i !== Number(index)) return leg
+      return field === 'mode' ? {...leg, mode:Number(event.detail.value), time:''} : {...leg, time:event.detail.value}
+    })
+    this.setData({legs})
+  },
   onDaysInput(event) { this.setData({ daysInput: event.detail.value }) },
   onTravelersInput(event) { this.setData({ travelersInput: event.detail.value }) },
   chooseBudgetTier(event) { this.setData({ budgetTier: event.currentTarget.dataset.value }) },
@@ -443,6 +453,15 @@ Page({
       return
     }
     const styles = this.selectedLabel('styles')
+    const [arrival, departure] = this.data.legs
+    if (this.data.legs.some(leg => leg.mode && !leg.time)) {
+      wx.showToast({title:'请填写时间或选暂不确定',icon:'none'})
+      return
+    }
+    if (days === 1 && arrival.time && departure.time && arrival.time >= departure.time) {
+      wx.showToast({title:'离开时间须晚于到达',icon:'none'})
+      return
+    }
     if (!styles.includes('博物馆') && /博物馆|博物院|museum/i.test(this.data.mustGo)) {
       wx.showToast({title: '必去含博物馆，请勾选或移除', icon: 'none'})
       return
@@ -453,6 +472,7 @@ Page({
     const interests = [...new Set(styles.map(label => STYLE_TO_INTEREST[label] || label))]
     const details = [
       `目的地：${city}`, `天数：${days}天`, `人数：${travelers}人`,
+      ...this.data.legs.map(leg => leg.label + '：' + this.data.travelModes[leg.mode] + leg.time),
       `住宿预算档：${({budget:'经济',mid:'舒适',upscale:'豪华',luxury:'顶奢'})[this.data.budgetTier]}`,
       interests.length ? `兴趣：${interests.join('、')}` : '', `节奏：${pace}`, `作息：${wake}；起床时间：${wakeOption.time}`,
       this.data.mustGo.trim() ? `必去：${this.data.mustGo.trim()}` : '必去：无',
@@ -526,7 +546,8 @@ Page({
     const stage = data.stage
     if (stage === 'researching' || stage === 'research') return this.advance(await this.waitResearch())
     if (stage === 'selection') {
-      const candidates = flattenCandidates(data.candidates).filter(item =>
+      const candidates = flattenCandidates(data.candidates).filter(item => item.type !== 'food' &&
+        (!/咖啡|coffee|caf[eé]/i.test(item.name) || this.data.mustGo.includes(item.name))).filter(item =>
         this.selectedLabel('styles').includes('博物馆') || !/博物馆|博物院|museum/i.test([item.name, item.category, item.type].join(' ')))
       const days = requirementDays(data.travel_requirement || this.data.requirement)
       const dailyCount = Number((data.travel_requirement && data.travel_requirement.daily_attraction_count) || 3)
@@ -578,10 +599,13 @@ Page({
           this._placesApplied = true
         } catch (error) { selectionError = `备选安排未完成：${error.message}` }
       }
+      const gaps = selectedDays.filter(day => !(day.items || []).some(row =>
+        row.activity === 'attraction' && !/咖啡|coffee|café|cafe/i.test(row.name || row.location || '')))
+        .map(day => '第' + day.day_number + '天没有主景点，请检查到离时间或补选景点。')
       this.setData({
         phase: 'draft', busy: false, draftDays: selectedDays, score,
-        qualityStatus: selectionError ? 'draft' : (review.passed ? 'pass' : (Object.keys(review).length ? 'draft' : 'unknown')),
-        issues: selectionError ? [selectionError, ...(review.issues || [])] : (review.issues || []),
+        qualityStatus: selectionError || gaps.length ? 'draft' : (review.passed ? 'pass' : (Object.keys(review).length ? 'draft' : 'unknown')),
+        issues: [selectionError, ...gaps, ...(review.issues || [])].filter(Boolean),
         planningError: selectionError,
         progressText: review.passed ? `评审通过 ${score}/100` : (Object.keys(review).length ? `草稿 · 质量 ${score}/100` : '草稿 · 评审状态未知')
       })

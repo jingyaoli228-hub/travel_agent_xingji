@@ -33,6 +33,13 @@
     <view class="section-title">城市</view><input class="line-input" value="{{cityInput}}" placeholder="目的地城市" bindinput="onCityInput" />
     <view class="section-title">天数</view><input class="line-input" value="{{daysInput}}" type="number" placeholder="行程天数" bindinput="onDaysInput" />
     <view class="section-title">人数</view><input class="line-input" value="{{travelersInput}}" type="number" placeholder="出行人数" bindinput="onTravelersInput" />
+    <view class="section-title">订好往返机票或火车票了吗？</view>
+    <view class="flow__sub">有票请填落地、到站和起飞、发车时间。还没订票可以填预计时间，不确定就按日常作息安排。</view>
+    <view wx:for="{{legs}}" wx:key="label" class="requirement-card">
+      <picker range="{{travelModes}}" value="{{item.mode}}" data-index="{{index}}" data-field="mode" bindchange="changeLeg"><view class="line-input">{{item.label}} · {{travelModes[item.mode]}} ▾</view></picker>
+      <picker wx:if="{{item.mode}}" mode="time" value="{{item.time || '12:00'}}" data-field="time" data-index="{{index}}" bindchange="changeLeg"><view class="line-input">{{item.time || '点选当地时间'}} ›</view></picker>
+    </view>
+    <view class="flow__sub">默认预留出站与赶车时间。飞机落地后 60 分钟、起飞前 180 分钟，火车到站后 30 分钟、发车前 90 分钟。预计时间直接作为游玩边界。</view>
     <view class="section-title">预算档</view><view class="option-row"><view wx:for="{{hotelOptions}}" wx:key="value" class="style-option {{budgetTier===item.value?'is-selected':''}}" data-value="{{item.value}}" bindtap="chooseBudgetTier">{{item.label}}</view></view>
     <view class="self-select {{wantSelfSelect?'is-selected':''}}" bindtap="toggleSelfSelect">{{wantSelfSelect?'✓ ':''}}我想自己挑景点</view>
     <view wx:if="{{profileHint}}" class="profile-hint">{{profileHint}}</view>

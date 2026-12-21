@@ -129,6 +129,11 @@ def requirement_agent_node(state: AgentState) -> Dict[str, Any]:
     import re
     req = result.requirement
     if user_message.startswith("请更新本次需求："):
+        for label, field in (("首日到达", "arrival"), ("末日离开", "departure")):
+            leg = re.search(label + r"：(飞机|火车|预计时间|暂不确定)([0-2]\d:[0-5]\d)?", user_message)
+            if leg:
+                setattr(req, field + "_mode", leg[1])
+                setattr(req, field + "_time", leg[2])
         for label, field in (("必去", "requested_places"), ("不想去", "excluded_places")):
             value = re.search(label + r"：([^；。]*)", user_message)
             if value:
@@ -826,6 +831,13 @@ def final_output_node(state: AgentState) -> Dict[str, Any]:
     itinerary = _itinerary_from_state(state)
     review_data = state.get("review_report") or {}
     report = ReviewReport(**review_data) if review_data else None
+    import re
+    gaps = [day.day_number for day in itinerary.days if not any(
+        i.activity == "attraction" and not re.search("咖啡|coffee|caf[eé]", i.name or i.location, re.I)
+        for i in day.items)]
+    if report and gaps:
+        report.passed = False
+        report.issues.extend(f"第{n}天未排入主景点，请核对到离时间和候选数量。" for n in gaps)
     selected = state.get("selected_places") or {"experiences": []}
 
     total_attraction_cost = sum(
@@ -930,6 +942,7 @@ def final_output_node(state: AgentState) -> Dict[str, Any]:
 
     return {
         "final_plan": plan.model_dump(),
+        "review_report": report.model_dump() if report else review_data,
         "stage": "done",
         "current_node": "final_output",
         "need_user_input": False,
