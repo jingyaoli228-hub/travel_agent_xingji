@@ -1,10 +1,11 @@
 const api = require('../../utils/api')
+const playcards = require('../../data/beijing-top20-playcards')
 
 const STYLE_OPTIONS = ['人文古迹', '博物馆', '美食', '拍照', '自然']
 const PACE_OPTIONS = ['特种兵', '适中', '松弛']
 const WAKE_OPTIONS = [{ label: '早起', time: '07:00' }, { label: '正常', time: '08:30' }, { label: '晚起', time: '10:00' }]
 const STYLE_TO_INTEREST = {
-  '人文古迹': '人文', '博物馆': '人文', '美食': '美食', '拍照': '摄影', '自然': '自然'
+  '人文古迹': '人文', '博物馆': '博物馆', '美食': '美食', '拍照': '摄影', '自然': '自然'
 }
 
 function newTripId() {
@@ -15,13 +16,17 @@ function flattenCandidates(candidates) {
   const groups = (candidates && candidates.experiences) || {}
   const rows = []
   Object.keys(groups).forEach(group => {
-    ;(groups[group] || []).forEach(item => rows.push(Object.assign({ group, choice: 'want' }, item)))
+    ;(groups[group] || []).forEach(item => rows.push(Object.assign({ group, choice: 'want', child_count: (item.children || []).length }, item)))
   })
   return rows
 }
 
 function requirementDays(requirement) {
   return Number((requirement && requirement.duration_days) || 3)
+}
+
+function budgetTierValue(value) {
+  return ({ budget: 'budget', '经济': 'budget', mid: 'mid', '舒适': 'mid', upscale: 'upscale', '高端': 'upscale', '豪华': 'upscale', luxury: 'luxury', '顶奢': 'luxury' })[value] || 'mid'
 }
 
 function matchesRequiredName(candidate, requested) {
@@ -32,16 +37,25 @@ function matchesRequiredName(candidate, requested) {
 
 Page({
   data: {
-    navH: 64, phase: 'input', prompt: '', busy: false,
+    navH: 64, phase: 'input', prompt: '', busy: false, pendingTripId: '', existingDraft: false,
     clarificationText: '', clarificationReply: '',
     styles: STYLE_OPTIONS.map(label => ({ label, selected: false })),
     paces: PACE_OPTIONS.map(label => ({ label, selected: label === '适中' })),
     wakes: WAKE_OPTIONS.map(item => ({ ...item, selected: item.label === '正常' })),
     mustGo: '', avoid: '', profileHint: '', requirement: {},
+    cityInput: '', daysInput: '', travelersInput: '', budgetTier: 'mid', wantSelfSelect: false,
     progressText: '正在理解需求…', progressStep: 0, daySkeletons: [],
     candidates: [], selectedCount: 0, capacity: 0, overflow: 0,
+    mealTypes: ['本地菜'], mealOptions: ['本地菜','面食','清淡','素食','火锅','咖啡简餐','随便'].map(label => ({ label, selected: label === '本地菜' })),
+    restaurantNotes: '', restaurantKeyword: '本地菜', restaurantMeal: 'lunch', restaurantCandidates: [], selectedRestaurants: {},
+    hotelTier: 'mid', hotelSkipped: false, hotelKeyword: '', hotelCandidates: [], selectedHotel: null, hotelAlternatives: [], restaurantAlternatives: { lunch: [], dinner: [] }, alternativeIds: {},
+    placesLoading: false, placesError: '',
+    hotelOptions: [{value:'budget',label:'经济'},{value:'mid',label:'舒适'},{value:'upscale',label:'豪华'},{value:'luxury',label:'顶奢'}],
+    candidatePlay: null, selectedPlaces: [], excludedPlaces: [],
     draftDays: [], score: 0, qualityStatus: 'unknown', issues: [], planningError: '',
-    partialDays: []
+    partialDays: [], xhsNotes: [], xhsLoading: false, xhsLoaded: false,
+    xhsError: '', showXhsSheet: false, xhsState: 'checking', xhsPhone: '', xhsCode: '',
+    xhsBusy: false, xhsInfo: ''
   },
 
   onLoad() {
@@ -49,16 +63,284 @@ Page({
     wx.removeStorageSync('travel-agent:draft-prompt')
     this.setData({ prompt })
     this.loadProfile()
+    const pendingTripId = wx.getStorageSync('travel-agent:planning-trip-id')
+    if (pendingTripId && !prompt) this.setData({ pendingTripId })
+  },
+
+  onShow() {
+    if (this._tripId && this.data.phase === 'planning' && !this._resuming) this.resumePlanning()
   },
 
   onUnload() { this.stopProgress() },
   onNavReady(event) { this.setData({ navH: event.detail.totalHeight }) },
   goBack() { wx.navigateBack() },
   onPromptInput(event) { this.setData({ prompt: event.detail.value }) },
+  async resumePreviousTrip() {
+    if (!this.data.pendingTripId) return
+    this._tripId = this.data.pendingTripId
+    const alternatives = wx.getStorageSync(`travel-agent:alternatives:${this._tripId}`)
+    if (alternatives) this.setData(alternatives)
+    this.setData({ phase: 'planning', busy: true })
+    if (!(await this.resumePlanning())) {
+      this.setData({ phase: 'input', busy: false, pendingTripId: '' })
+      wx.removeStorageSync('travel-agent:planning-trip-id')
+      wx.showToast({ title: '上次行程无法恢复，请新建行程', icon: 'none' })
+    }
+  },
   onClarificationInput(event) { this.setData({ clarificationReply: event.detail.value }) },
   choosePrompt(event) { this.setData({ prompt: event.currentTarget.dataset.text }) },
   onMustInput(event) { this.setData({ mustGo: event.detail.value }) },
   onAvoidInput(event) { this.setData({ avoid: event.detail.value }) },
+  onCityInput(event) { this.setData({ cityInput: event.detail.value }) },
+  onDaysInput(event) { this.setData({ daysInput: event.detail.value }) },
+  onTravelersInput(event) { this.setData({ travelersInput: event.detail.value }) },
+  chooseBudgetTier(event) { this.setData({ budgetTier: event.currentTarget.dataset.value }) },
+  toggleSelfSelect() { this.setData({ wantSelfSelect: !this.data.wantSelfSelect }) },
+  onRestaurantNotes(event) { this.setData({ restaurantNotes: event.detail.value }) },
+  onRestaurantKeyword(event) { this.setData({ restaurantKeyword: event.detail.value }) },
+  onHotelKeyword(event) { this.setData({ hotelKeyword: event.detail.value }) },
+  chooseRestaurantMeal(event) { this.setData({ restaurantMeal: event.currentTarget.dataset.value }) },
+  async searchRestaurants() {
+    const requestId = (this._placeSearchId || 0) + 1
+    this._placeSearchId = requestId
+    this.setData({ placesLoading: true, placesError: '' })
+    try {
+      const result = await api.discoverStaysDining(this.data.requirement.destination || this.data.cityInput, 'restaurant', 'mid', this.data.restaurantKeyword.trim())
+      if (requestId !== this._placeSearchId) return
+      this.setData({ restaurantCandidates: result.results || [], placesLoading: false,
+        placesError: (result.results || []).length ? '' : '该关键词暂无可定位的餐厅，请换个菜系或店名' })
+    } catch (error) { if (requestId !== this._placeSearchId) return; this.setData({ placesLoading: false, placesError: error.message }) }
+  },
+  chooseRestaurant(event) {
+    const item = this.data.restaurantCandidates[Number(event.currentTarget.dataset.index)]
+    if (!item) return
+    this.toggleAlternative(this.data.restaurantMeal, item)
+  },
+  toggleAlternative(kind, item) {
+    const list = kind === 'hotels' ? this.data.hotelAlternatives : this.data.restaurantAlternatives[kind]
+    const exists = list.some(row => row.place_id === item.place_id)
+    if (!exists && list.length >= 5) { wx.showToast({ title: '每类最多5个备选', icon: 'none' }); return }
+    const next = exists ? list.filter(row => row.place_id !== item.place_id) : list.concat(item)
+    const alternativeIds = { ...this.data.alternativeIds, [`${kind}:${item.place_id}`]: !exists }
+    this._placesApplied = false
+    if (kind === 'hotels') this.setData({ hotelAlternatives: next, alternativeIds, hotelSkipped: false })
+    else this.setData({ restaurantAlternatives: { ...this.data.restaurantAlternatives, [kind]: next }, alternativeIds })
+    if (this._tripId) wx.setStorageSync(`travel-agent:alternatives:${this._tripId}`, {
+      hotelAlternatives: this.data.hotelAlternatives, restaurantAlternatives: this.data.restaurantAlternatives, alternativeIds
+    })
+  },
+  removeAlternative(event) {
+    this.toggleAlternative(event.currentTarget.dataset.kind, { place_id: event.currentTarget.dataset.id })
+  },
+  async searchHotels() {
+    const requestId = (this._placeSearchId || 0) + 1
+    this._placeSearchId = requestId
+    this.setData({ placesLoading: true, placesError: '' })
+    try {
+      const result = await api.discoverStaysDining(this.data.requirement.destination || this.data.cityInput, 'hotel', this.data.hotelTier, this.data.hotelKeyword.trim())
+      if (requestId !== this._placeSearchId) return
+      this.setData({ hotelCandidates: result.results || [], placesLoading: false,
+        placesError: (result.results || []).length ? '' : '当前档位和品牌没有找到可定位酒店，请更换品牌或档位' })
+    } catch (error) { if (requestId !== this._placeSearchId) return; this.setData({ placesLoading: false, placesError: error.message }) }
+  },
+  chooseHotel(event) {
+    const item = this.data.hotelCandidates[Number(event.currentTarget.dataset.index)]
+    if (item) this.toggleAlternative('hotels', item)
+  },
+  toggleMeal(event) {
+    const value = event.currentTarget.dataset.value
+    const mealOptions = this.data.mealOptions.map(item => item.label === value ? { ...item, selected: !item.selected } : item)
+    this.setData({ mealOptions, mealTypes: mealOptions.filter(item => item.selected).map(item => item.label) })
+  },
+  chooseHotelTier(event) { this.setData({ hotelTier: event.currentTarget.dataset.value }, () => this.searchHotels()) },
+  async openCandidatePlay(event) {
+    const index = Number(event.currentTarget.dataset.index)
+    const item = this.data.candidates[index]
+    if (!item) return
+    const local = /北京/.test(this.data.cityInput || item.address || '') &&
+      playcards.find(card => item.name && (item.name === card.name || item.name.startsWith(card.name + '（')))
+    const play = local ? {
+      title: local.name, summary: local.why, duration: local.durationMinutes,
+      children: (local.route || []).map(row => ({ name: row.title, detail: `${row.time} · ${row.desc}` })),
+      route: local.route || [], mustSee: local.mustSee || [], skippable: local.skippable || [], tips: local.tips || [],
+      sourceStatus: local.sourceStatus || '示例 · 需核实', sources: local.sources || []
+    } : {
+      title: item.name, summary: (item.why_recommended || [])[0] || item.short_description || '',
+      duration: item.duration_minutes || 0, children: (item.children || []).map(row => ({ name: row.name, detail: row.description || '' })),
+      route: [], mustSee: item.highlights || [], skippable: [], tips: item.drawbacks || item.disadvantages || [],
+      sourceStatus: (item.source && item.source.title) || '联网资料待核实',
+      sources: item.source && item.source.url ? [item.source] : []
+    }
+    play.background = item.detailed_description || item.short_description || ''
+    play.reasons = [...new Set([...(item.why_recommended || []), ...(item.advantages || [])])].filter(x => x && x !== play.summary)
+    const stops = play.children.map(x => x.name).filter(Boolean)
+    const minutes = Number(play.duration)
+    const focus = stops[0] || play.mustSee[0] || item.name
+    const advice = /古镇|古街|老街|古城|村寨|苗寨/.test(item.name)
+      ? '从老街主轴辨认街巷格局，再挑一条支巷慢走。拍摄居民和店内陈设前先征得同意。'
+      : /山|公园|湖|瀑布|峡谷/.test(item.name)
+        ? '先看步道坡度和回程出口，优先走景观集中的一段。雨后避开湿滑临水路段。'
+        : /馆|展览/.test(item.name)
+          ? '先查预约与闭馆日，到馆看楼层导览，选一个主题细看，再按剩余时间补临展。'
+          : '先看入口导览，选最感兴趣的一处细看，再沿出口方向补看周边，避免折返。'
+    play.visit = [advice, minutes >= 30 ? '按 ' + minutes + ' 分钟估算，留 ' + Math.ceil(minutes / 5) + ' 分钟进出和休息，其余时间优先看' + focus + '。' : '建议先确认开放时间和最晚入场时间。']
+    if (stops.length > 1) play.visit.push('时间充裕可加看' + stops.slice(1, 4).join('、') + '，实际顺序以现场导览为准。')
+    play.mustSeeText = play.mustSee.join('、') || '暂无可核实建议'
+    play.skippableText = play.skippable.join('、') || '暂无可核实建议'
+    if (item.place_id) {
+      try {
+        wx.setStorageSync('travel-agent:visit:' + item.place_id, {
+          why: [play.summary, play.background].filter(Boolean).join(' '), tips: [...play.visit, ...play.tips],
+          mustSee: play.mustSee, skippable: play.skippable, sources: play.sources, route: play.route,
+          sourceStatus: play.sourceStatus, updatedAt: new Date().toISOString().slice(0, 10)
+        })
+      } catch (_) { /* A full cache should not prevent opening a card. */ }
+    }
+    this.setData({ candidatePlay: { ...item, index, play, expanded: false, loading: Boolean(item.place_id), guideMessage: '' } })
+    if (!item.place_id) return
+    try {
+      const guide = await api.getPlaceGuide(item.place_id)
+      const details = guide.details || {}
+      const current = this.data.candidatePlay
+      if (!current || current.index !== index) return
+      const photos = [...new Set((details.photos || []).filter(url => typeof url === 'string' && /^https:\/\//.test(url)))]
+      this.setData({ candidatePlay: { ...current, guide, photos, loading: false } })
+    } catch (_) {
+      const current = this.data.candidatePlay
+      if (current && current.index === index) this.setData({ candidatePlay: { ...current, loading: false, guideMessage: '暂无可核实的地点攻略，以下玩法资料如标为示例请以现场信息为准。' } })
+    }
+  },
+  closeCandidatePlay() { this.setData({ candidatePlay: null }) },
+  togglePlayExpanded() {
+    const current = this.data.candidatePlay
+    if (current) this.setData({ candidatePlay: { ...current, expanded: !current.expanded } })
+  },
+  onXhsPhoneInput(event) { this.setData({ xhsPhone: event.detail.value }) },
+  onXhsCodeInput(event) { this.setData({ xhsCode: event.detail.value }) },
+  async startXhsFlow() {
+    if (!this._tripId) return
+    try {
+      const result = await api.getXhsDirectStatus(this._tripId)
+      if (this.data.phase !== 'planning') return
+      if (result.state === 'authenticated' || result.state === 'done') {
+        const notes = result.notes || []
+        this.setData({ xhsInfo: notes.length ? `已检索到 ${notes.length} 条小红书攻略` : '小红书已登录，正在检索本行程攻略…', xhsNotes: notes, xhsLoaded: notes.length > 0 })
+        return
+      }
+      if (result.state === 'needs_login') {
+        this.setData({ showXhsSheet: true, xhsState: 'confirm',
+          xhsPhone: wx.getStorageSync('travel-agent:xhs-last-phone') || '' })
+      } else {
+        this.setData({ xhsInfo: '小红书暂不可用，已用联网攻略与知识库继续规划。' })
+      }
+    } catch (_) { this.setData({ xhsInfo: '小红书暂不可用，已用联网攻略与知识库继续规划。' }) }
+  },
+  async refreshXhsStatus() {
+    if (!this._tripId) return
+    try {
+      const result = await api.getXhsDirectStatus(this._tripId)
+      if (result.state === 'done') {
+        const notes = result.notes || []
+        this.setData({ xhsNotes: notes, xhsLoaded: true,
+          xhsInfo: notes.length ? `已检索到 ${notes.length} 条小红书攻略` : '小红书已登录，暂无相关笔记' })
+      }
+    } catch (_) {}
+  },
+  async searchXhsNow() {
+    if (!this._tripId || this.data.xhsBusy) return
+    this.setData({ xhsBusy: true, xhsInfo: '正在检索小红书攻略…' })
+    try {
+      const result = await api.searchXhsDirect(this._tripId)
+      if (result.state === 'done') {
+        const notes = result.notes || []
+        this.setData({ xhsNotes: notes, xhsLoaded: true, xhsInfo: `已检索到 ${notes.length} 条小红书攻略` })
+      } else if (result.state === 'needs_login') {
+        this.setData({ showXhsSheet: true, xhsState: 'confirm', xhsInfo: '小红书需要重新登录' })
+      } else {
+        this.setData({ xhsInfo: result.state === 'challenge' ? '请在电脑完成小红书扫码验证后重试' : '小红书搜索暂不可用，请稍后重试' })
+      }
+    } catch (error) { this.setData({ xhsInfo: error.message || '小红书搜索失败' }) }
+    finally { this.setData({ xhsBusy: false }) }
+  },
+  async confirmXhs() {
+    if (this.data.xhsBusy) return
+    const phone = String(this.data.xhsPhone || '').trim()
+    if (!/^1[3-9]\d{9}$/.test(phone)) {
+      this.setData({ xhsError: '请输入 11 位手机号' }); return
+    }
+    this.setData({ xhsBusy: true, xhsState: 'loading', xhsError: '' })
+    try { this.handleXhsAction(await api.startXhsDirect(this._tripId, phone)) }
+    catch (_) { this.handleXhsAction({ state: 'unavailable' }) }
+  },
+  async verifyXhs() {
+    if (this.data.xhsBusy) return
+    const code = String(this.data.xhsCode || '').trim()
+    if (!/^\d{6}$/.test(code)) { this.setData({ xhsError: '请输入 6 位验证码' }); return }
+    this.setData({ xhsBusy: true, xhsState: 'loading', xhsError: '' })
+    try { this.handleXhsAction(await api.verifyXhsDirect(this._tripId, code)) }
+    catch (_) { this.handleXhsAction({ state: 'unavailable' }) }
+  },
+  handleXhsAction(result) {
+    const state = result.state
+    if (state === 'done') {
+      wx.setStorageSync('travel-agent:xhs-last-phone', this.data.xhsPhone)
+      this.setData({ xhsBusy: false, showXhsSheet: false, xhsState: 'done',
+        xhsNotes: result.notes || [], xhsInfo: `已检索到 ${(result.notes || []).length} 条小红书攻略` })
+      wx.showToast({ title: '已补充小红书攻略', icon: 'none' })
+    } else if (state === 'needs_code') {
+      this.setData({ xhsBusy: false, xhsState: 'code', xhsError: '' })
+    } else if (state === 'invalid_code') {
+      this.setData({ xhsBusy: false, xhsState: 'code', xhsError: '验证码错误或已过期' })
+    } else if (state === 'verify_unconfirmed' || state === 'login_rejected') {
+      this.setData({ xhsBusy: false, xhsState: 'code',
+        xhsError: state === 'verify_unconfirmed' ? '尚未确认登录成功，请核对验证码后重试。' : '小红书未通过登录，请核对验证码或重新发送。' })
+    } else {
+      this.setData({ xhsBusy: false, xhsState: 'failed',
+        xhsError: state === 'challenge' ? '请在电脑弹出的小红书页面完成扫码或安全验证，然后点重试。' :
+          state === 'ip_restricted' ? '小红书限制了当前网络。' :
+          state === 'rate_limited' ? '小红书操作频繁，请稍后重试。' :
+          state === 'login_form_lost' ? '登录页面已刷新，请重新获取验证码。' :
+          state === 'send_failed' ? '小红书未发送验证码，请稍后重试。' :
+          state === 'send_unconfirmed' ? '未能确认验证码已发送，请稍后重试。' : '小红书暂不可用。' })
+    }
+  },
+  async skipXhs() {
+    this.setData({ showXhsSheet: false, xhsBusy: false,
+      xhsInfo: '小红书暂不可用，已用联网攻略与知识库继续规划。' })
+    try { await api.skipXhsDirect(this._tripId) } catch (_) {}
+  },
+  retryXhs() { this.setData({ xhsState: 'confirm', xhsError: '' }) },
+  stopXhsSheetTap() {},
+  async loadXhsGuides() {
+    if (!this._tripId || this.data.xhsLoading) return
+    this.setData({ xhsLoading: true, xhsError: '' })
+    try {
+      const result = await api.getXhsGuides(this._tripId)
+      const notes = (result.notes || []).map(note => ({
+        title: note.title, url: note.url,
+        excerpt: String(note.snippet || '').replace(/^Published:.*\n|^Author:.*\n|^Highlights:\s*/gm, '').trim().slice(0, 180)
+      }))
+      this.setData({ xhsNotes: notes, xhsLoading: false, xhsLoaded: true,
+        xhsError: notes.length ? '' : '公开索引暂未找到可核实的小红书笔记，可继续使用其他联网攻略。' })
+    } catch (error) {
+      this.setData({ xhsLoading: false, xhsLoaded: true, xhsError: error.message || '小红书攻略检索失败' })
+    }
+  },
+  copyXhsLink(event) {
+    const note = this.data.xhsNotes[Number(event.currentTarget.dataset.index)]
+    if (note) wx.setClipboardData({ data: note.url })
+  },
+  stopCandidatePlayTap() {},
+  chooseCandidatePlay(event) {
+    const index = Number(event.currentTarget.dataset.index)
+    const choice = event.currentTarget.dataset.choice
+    if (this.data.candidates[index] && this.data.candidates[index].fixedMust && choice !== 'must') {
+      wx.showToast({ title: '需求中指定的必去地点不能排除', icon: 'none' }); return
+    }
+    const candidates = this.data.candidates.map((item, idx) => idx === index ? { ...item, choice } : item)
+    const selectedCount = candidates.filter(item => item.choice !== 'exclude').length
+    this.setData({ candidates, candidatePlay: null, selectedCount, overflow: Math.max(selectedCount - this.data.capacity, 0) })
+  },
 
   async loadProfile() {
     const userId = wx.getStorageSync('travel-agent:user-id') || 'owner'
@@ -71,7 +353,7 @@ Page({
         ...item, selected: interests.includes(STYLE_TO_INTEREST[item.label] || item.label)
       }))
       this.setData({
-        styles,
+        styles: this._stylesEdited ? this.data.styles : styles,
         profileHint: context.prefilled ? '已按你的历史偏好预填，带「上次」的可直接确认' : ''
       })
     } catch (_) {}
@@ -84,8 +366,8 @@ Page({
     }))
     this.setData({ [key]: rows })
   },
-  toggleStyle(event) { this.toggleOption('styles', Number(event.detail.value)) },
-  choosePace(event) { this.toggleOption('paces', Number(event.detail.value)) },
+  toggleStyle(event) { this._stylesEdited = true; this.toggleOption('styles', Number(event.currentTarget.dataset.index)) },
+  choosePace(event) { this.toggleOption('paces', Number(event.currentTarget.dataset.index)) },
   chooseWake(event) { this.toggleOption('wakes', Number(event.currentTarget.dataset.index)) },
 
   async submitIntent() {
@@ -94,7 +376,11 @@ Page({
     const tripId = newTripId()
     const userId = wx.getStorageSync('travel-agent:user-id') || 'owner'
     this._tripId = tripId
-    this.setData({ busy: true })
+    this._existingDraft = false
+    this._placesApplied = false
+    this.setData({ existingDraft: false })
+    wx.setStorageSync('travel-agent:planning-trip-id', tripId)
+    this.setData({ busy: true, pendingTripId: '' })
     try {
       const result = await api.postChat(tripId, prompt, userId)
       this.handleRequirementResult(result)
@@ -121,9 +407,13 @@ Page({
       busy: false,
       phase: 'preferences',
       requirement,
+      cityInput: requirement.region_preferences && requirement.region_preferences.includes('凯里') && requirement.region_preferences.includes('贵阳')
+        ? requirement.region_preferences.join('、') : requirement.destination || '',
+      daysInput: String(requirement.duration_days || ''),
+      travelersInput: String(requirement.num_travelers || requirement.traveler_count || ''),
+      budgetTier: budgetTierValue(requirement.budget_tier || (wx.getStorageSync('travel-agent:last-preferences') || {}).budgetTier),
       daySkeletons: Array.from({ length: days }, (_, i) => ({ day: i + 1, ready: false }))
     })
-    api.prefetchResearch(this._tripId, requirement).catch(() => {})
   },
 
   async submitClarification() {
@@ -144,18 +434,31 @@ Page({
   },
 
   async confirmPreferences() {
-    if (this.data.busy) return
+    if (this.data.busy || this.data.phase !== 'preferences' || !this._tripId) return
+    const city = this.data.cityInput.trim()
+    const days = Number(this.data.daysInput)
+    const travelers = Number(this.data.travelersInput)
+    if (!city || !Number.isInteger(days) || days < 1 || days > 30 || !Number.isInteger(travelers) || travelers < 1 || travelers > 30) {
+      wx.showToast({ title: '请确认城市、1—30 天和 1—30 人', icon: 'none' })
+      return
+    }
     const styles = this.selectedLabel('styles')
+    if (!styles.includes('博物馆') && /博物馆|博物院|museum/i.test(this.data.mustGo)) {
+      wx.showToast({title: '必去含博物馆，请勾选或移除', icon: 'none'})
+      return
+    }
     const pace = this.selectedLabel('paces')[0] || '适中'
     const wakeOption = this.data.wakes.find(item => item.selected) || this.data.wakes[1]
     const wake = wakeOption.label
     const interests = [...new Set(styles.map(label => STYLE_TO_INTEREST[label] || label))]
     const details = [
+      `目的地：${city}`, `天数：${days}天`, `人数：${travelers}人`,
+      `住宿预算档：${({budget:'经济',mid:'舒适',upscale:'豪华',luxury:'顶奢'})[this.data.budgetTier]}`,
       interests.length ? `兴趣：${interests.join('、')}` : '', `节奏：${pace}`, `作息：${wake}；起床时间：${wakeOption.time}`,
       this.data.mustGo.trim() ? `必去：${this.data.mustGo.trim()}` : '必去：无',
-      this.data.avoid.trim() ? `不想去：${this.data.avoid.trim()}` : '不想去：无'
+      '不想去：' + ([this.data.avoid.trim(), styles.includes('博物馆') ? '' : '博物馆'].filter(Boolean).join('、') || '无')
     ].filter(Boolean).join('；')
-    wx.setStorageSync('travel-agent:last-preferences', { styles, pace, wake })
+    wx.setStorageSync('travel-agent:last-preferences', { styles, pace, wake, budgetTier: this.data.budgetTier })
     this.setData({ busy: true, phase: 'planning', progressText: '正在准备目的地资料…' })
     this.startProgress()
     try {
@@ -163,11 +466,22 @@ Page({
       // “修改 + 确认” in one message made the confirmation node skip every
       // chip and must-go field on real devices.
       let result = await api.postChat(this._tripId, `请更新本次需求：${details}。`, wx.getStorageSync('travel-agent:user-id'))
-      if ((result.data && result.data.stage) === 'confirmation') {
-        result = await api.postChat(this._tripId, '确认，按以上信息开始搜索和规划。', wx.getStorageSync('travel-agent:user-id'))
+      if (!result.data || result.data.stage !== 'confirmation') {
+        this.stopProgress()
+        this.handleRequirementResult(result)
+        return
       }
+      result = await api.postChat(this._tripId, '确认，按以上信息开始搜索和规划。', wx.getStorageSync('travel-agent:user-id'))
+      if (!result.data || !['researching', 'research', 'selection'].includes(result.data.stage)) {
+        throw new Error('需求尚未确认，未开始检索')
+      }
+      this.setData({ requirement: result.data.travel_requirement || this.data.requirement, hotelTier: this.data.budgetTier,
+        phase: 'planning', busy: true, progressText: '正在使用联网攻略与知识库检索目的地资料…' })
+      this.startXhsFlow()
       await this.advance(result)
-    } catch (error) { this.showPlanningError(error) }
+    } catch (error) {
+      if (!(await this.resumePlanning())) this.showPlanningError(error)
+    }
   },
 
   startProgress() {
@@ -183,14 +497,26 @@ Page({
   stopProgress() { if (this._progressTimer) clearInterval(this._progressTimer) },
 
   async waitResearch() {
+    let consecutiveErrors = 0
     for (let attempt = 0; attempt < 90; attempt += 1) {
       await new Promise(resolve => setTimeout(resolve, 2000))
-      const status = await api.getResearchStatus(this._tripId)
+      let status
+      try {
+        status = await api.getResearchStatus(this._tripId)
+        consecutiveErrors = 0
+      } catch (error) {
+        consecutiveErrors += 1
+        if (consecutiveErrors < 5) continue
+        throw error
+      }
       const done = Object.values(status.progress || {}).filter(value => value === 'done').length
       const total = Math.max(Object.keys(status.progress || {}).length, 1)
       this.setData({ progressText: `正在准备目的地资料… ${done}/${total}` })
       if (status.status === 'error') throw new Error(status.error || '资料准备失败')
-      if (status.status === 'done' || status.status === 'idle') return api.getSession(this._tripId)
+      if (status.status === 'done' || status.status === 'idle') {
+        try { return await api.getSession(this._tripId) }
+        catch (error) { if (attempt < 89) continue; throw error }
+      }
     }
     throw new Error('资料准备超时，请稍后重试')
   },
@@ -200,25 +526,36 @@ Page({
     const stage = data.stage
     if (stage === 'researching' || stage === 'research') return this.advance(await this.waitResearch())
     if (stage === 'selection') {
-      const candidates = flattenCandidates(data.candidates)
+      const candidates = flattenCandidates(data.candidates).filter(item =>
+        this.selectedLabel('styles').includes('博物馆') || !/博物馆|博物院|museum/i.test([item.name, item.category, item.type].join(' ')))
       const days = requirementDays(data.travel_requirement || this.data.requirement)
       const dailyCount = Number((data.travel_requirement && data.travel_requirement.daily_attraction_count) || 3)
-      const capacity = days * dailyCount + days * 2
+      const capacity = days * dailyCount
       const mustNames = this.data.mustGo.split(/[、,，]/).map(value => value.trim()).filter(Boolean)
-      if (candidates.length > capacity) {
-        const rows = candidates.map(item => ({ ...item, choice: mustNames.some(name => matchesRequiredName(item.name, name)) ? 'must' : 'want' }))
+      if (candidates.length) {
+        const rows = candidates.map(item => {
+          const fixedMust = mustNames.some(name => matchesRequiredName(item.name, name))
+          return { ...item, fixedMust, choice: fixedMust ? 'must' : 'want' }
+        })
         this.stopProgress()
+        if (!this.data.wantSelfSelect && rows.length <= capacity) {
+          this.setData({ phase: 'meals', busy: false, candidates: rows, capacity,
+            selectedPlaces: rows, selectedCount: rows.length, excludedPlaces: [] })
+          return
+        }
         this.setData({
           phase: 'selection', busy: false, candidates: rows,
           selectedCount: rows.filter(item => item.choice !== 'exclude').length,
           capacity, overflow: Math.max(rows.filter(item => item.choice !== 'exclude').length - capacity, 0)
         })
+        this.refreshXhsStatus()
         return
       }
-      const planned = await api.postChat(this._tripId, '按推荐自动选择并生成草稿行程。', wx.getStorageSync('travel-agent:user-id'))
-      return this.advance(planned)
+      throw new Error('暂时没有可确认的主景点候选，请重试联网检索。')
     }
     if (['done', 'post_plan_feedback'].includes(stage) || data.itinerary || data.final_plan) {
+      this._existingDraft = true
+      this.setData({ existingDraft: true })
       this.stopProgress()
       const finalPlan = data.final_plan || {}
       const itinerary = data.itinerary || finalPlan.itinerary || {}
@@ -226,10 +563,27 @@ Page({
       const score = Math.round(Number(review.score || 0))
       wx.setStorageSync('travel-agent:active-trip-id', this._tripId)
       wx.setStorageSync('travel-agent:session-id', this._tripId)
+      let selectedDays = itinerary.days || []
+      let selectionError = ''
+      if (!this._placesApplied && (this.data.hotelAlternatives.length || this.data.restaurantAlternatives.lunch.length || this.data.restaurantAlternatives.dinner.length)) {
+        try {
+          const workspace = await api.getTripDays(this._tripId)
+          const result = await api.applyPlaceAlternatives(this._tripId, {
+            city: this.data.requirement.destination || this.data.cityInput, plan_version: workspace.plan_version,
+            hotels: this.data.hotelSkipped ? [] : this.data.hotelAlternatives.map(row => row.place_id),
+            lunch: this.data.restaurantAlternatives.lunch.map(row => row.place_id),
+            dinner: this.data.restaurantAlternatives.dinner.map(row => row.place_id)
+          })
+          selectedDays = result.days || selectedDays
+          this._placesApplied = true
+        } catch (error) { selectionError = `备选安排未完成：${error.message}` }
+      }
       this.setData({
-        phase: 'draft', busy: false, draftDays: itinerary.days || [], score,
-        qualityStatus: review.passed ? 'pass' : (Object.keys(review).length ? 'draft' : 'unknown'),
-        issues: review.issues || [], progressText: review.passed ? `评审通过 ${score}/100` : (Object.keys(review).length ? `草稿 · 质量 ${score}/100` : '草稿 · 评审状态未知')
+        phase: 'draft', busy: false, draftDays: selectedDays, score,
+        qualityStatus: selectionError ? 'draft' : (review.passed ? 'pass' : (Object.keys(review).length ? 'draft' : 'unknown')),
+        issues: selectionError ? [selectionError, ...(review.issues || [])] : (review.issues || []),
+        planningError: selectionError,
+        progressText: review.passed ? `评审通过 ${score}/100` : (Object.keys(review).length ? `草稿 · 质量 ${score}/100` : '草稿 · 评审状态未知')
       })
       return
     }
@@ -239,8 +593,8 @@ Page({
 
   cycleChoice(event) {
     const index = Number(event.currentTarget.dataset.index)
-    if (this.data.candidates[index] && this.data.candidates[index].choice === 'must') {
-      wx.showToast({ title: '必去地点会保留在行程中', icon: 'none' })
+    if (this.data.candidates[index] && this.data.candidates[index].fixedMust) {
+      wx.showToast({ title: '需求中指定的必去地点不能排除', icon: 'none' })
       return
     }
     const order = ['must', 'want', 'optional', 'exclude']
@@ -252,21 +606,71 @@ Page({
 
   async submitSelection(event) {
     if (this.data.busy) return
-    const recommended = event.currentTarget.dataset.mode === 'recommended'
-    if (recommended) {
-      this.setData({ phase: 'planning', busy: true, progressText: 'Agent 正在按全面性筛选并生成草稿…' })
-      this.startProgress()
-      try {
-        await this.advance(await api.postChat(
-          this._tripId, '按推荐自动选择并生成草稿行程。', wx.getStorageSync('travel-agent:user-id')
-        ))
-      } catch (error) { this.showPlanningError(error) }
+    const chosen = this.data.candidates.filter(item => item.choice !== 'exclude')
+    if (chosen.length > this.data.capacity) {
+      wx.showToast({ title: `当前选了 ${chosen.length} 个，请控制在 ${this.data.capacity} 个以内`, icon: 'none' })
       return
     }
-    let chosen = this.data.candidates.filter(item => item.choice !== 'exclude')
-    const waitlist = this.data.candidates.filter(item => !chosen.some(row => row.name === item.name)).map(item => item.name)
-    const message = `选择这些地点：${chosen.map(item => item.name).join('、')}。${waitlist.length ? `其余放入候补：${waitlist.join('、')}。` : ''}请生成草稿。`
-    this.setData({ phase: 'planning', busy: true, progressText: '正在按选择生成草稿…' })
+    this.setData({ phase: 'meals', busy: false, selectedPlaces: chosen, excludedPlaces: this.data.candidates.filter(item => item.choice === 'exclude').map(item => item.name) })
+  },
+  applyRecommendedSelection() {
+    const must = this.data.candidates.filter(item => item.choice === 'must')
+    if (must.length > this.data.capacity) {
+      wx.showToast({ title: '必去地点超过天数容量，请先调整行程天数', icon: 'none' })
+      return
+    }
+    const remaining = this.data.candidates.filter(item => item.choice !== 'must' && item.choice !== 'exclude')
+    const ranked = remaining.sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0))
+    const room = this.data.capacity - must.length
+    const desiredNiche = Math.max(0, Math.round(this.data.capacity * 0.45) - must.filter(item => item.selection_channel === 'niche').length)
+    const niche = ranked.filter(item => item.selection_channel === 'niche').slice(0, desiredNiche)
+    const mainstream = ranked.filter(item => item.selection_channel !== 'niche').slice(0, room - niche.length)
+    const selectedNames = new Set(must.concat(mainstream, niche).map(item => item.name))
+    const extras = ranked.filter(item => !selectedNames.has(item.name)).slice(0, Math.max(0, room - mainstream.length - niche.length))
+    const chosen = must.concat(mainstream, niche, extras)
+    for (const region of (this.data.requirement.region_preferences || [])) {
+      if (!['贵阳', '凯里'].includes(region) || chosen.some(item => item.region === region)) continue
+      const replacement = ranked.find(item => item.region === region)
+      const index = chosen.findIndex(item => item.choice !== 'must' && chosen.filter(x => x.region === item.region).length > 1)
+      if (replacement && index >= 0) chosen[index] = replacement
+    }
+    const chosenNames = new Set(chosen.map(item => item.name))
+    const candidates = this.data.candidates.map(item => chosenNames.has(item.name) ? item : { ...item, choice: 'exclude' })
+    this.setData({ phase: 'meals', busy: false, candidates, selectedPlaces: chosen,
+      selectedCount: chosen.length, overflow: 0,
+      excludedPlaces: candidates.filter(item => item.choice === 'exclude').map(item => item.name) })
+  },
+
+  continueMeals() {
+    if (!this.data.mealTypes.length) { wx.showToast({ title: '请至少选择一种餐型', icon: 'none' }); return }
+    this.setData({ phase: 'restaurants' })
+    this.searchRestaurants()
+  },
+  continueRestaurants() { this.setData({ phase: 'hotel', placesError: '' }); this.searchHotels() },
+  changePlaceSelection() { this.setData({ phase: 'restaurants', planningError: '' }); this.searchRestaurants() },
+  generateSelectedPlan(event) {
+    const skip = event && event.currentTarget && event.currentTarget.dataset.skip === 'true'
+    if (skip) this.setData({ hotelSkipped: true })
+    return this._generateSelectedPlan(skip)
+  },
+  async _generateSelectedPlan(skipHotel) {
+    if (this.data.busy) return
+    if (this._existingDraft) {
+      this.setData({ phase: 'planning', busy: true, progressText: '正在确认新选择的酒店和餐厅…' })
+      try { await this.advance(await api.getSession(this._tripId)) }
+      catch (error) { this.showPlanningError(error) }
+      return
+    }
+    const names = this.data.selectedPlaces.map(item => item.name)
+    const message = [
+      `只安排这些主景点：${names.join('、')}。`,
+      this.data.excludedPlaces.length ? `以下地点明确排除：${this.data.excludedPlaces.join('、')}。` : '',
+      `餐型偏好：${this.data.mealTypes.join('、')}。`,
+      this.data.restaurantNotes.trim() ? `餐厅偏好：${this.data.restaurantNotes.trim()}。` : '未选的餐位请沿路线安排；无可靠候选时保留待定餐位。',
+      '酒店和餐厅无需提前锁定，先按景点生成路线，再从用户保留的多个备选中择近安排，不顺路的备选不用强行加入。',
+      '请遵守已确认的日期、人数、预算、必去与不想去约束，完成质量评审后生成行程草稿。'
+    ].filter(Boolean).join('')
+    this.setData({ phase: 'planning', busy: true, progressText: '正在按你的景点、餐食与住宿偏好排程…' })
     this.startProgress()
     try { await this.advance(await api.postChat(this._tripId, message, wx.getStorageSync('travel-agent:user-id'))) }
     catch (error) { this.showPlanningError(error) }
@@ -291,6 +695,13 @@ Page({
     catch (error) { this.showPlanningError(error) }
   },
 
+  async retryPlaceBinding() {
+    if (this.data.busy) return
+    this.setData({ busy: true, planningError: '' })
+    try { await this.advance(await api.getSession(this._tripId)) }
+    catch (error) { this.setData({ busy: false, planningError: error.message }) }
+  },
+
   showPlanningError(error) {
     this.stopProgress()
     this.setData({ busy: false, phase: 'error', planningError: error.message || '规划失败' })
@@ -300,7 +711,34 @@ Page({
     }).catch(() => {})
   },
 
-  retry() { this.confirmPreferences() },
+  async resumePlanning() {
+    if (!this._tripId || this._resuming) return false
+    this._resuming = true
+    try {
+      const result = await api.getSession(this._tripId)
+      const stage = result.data && result.data.stage
+      if (['researching', 'research', 'selection', 'planning', 'done', 'post_plan_feedback'].includes(stage)) {
+        this.setData({ phase: 'planning', busy: true, planningError: '' })
+        this.startProgress()
+        await this.advance(result)
+        return true
+      }
+      if (['confirmation', 'clarification', 'region_confirmation'].includes(stage)) {
+        this.stopProgress()
+        this.handleRequirementResult(result)
+        return true
+      }
+      return false
+    } catch (_) { return false }
+    finally { this._resuming = false }
+  },
+  async retry() {
+    if (await this.resumePlanning()) return
+    this.setData({ phase: 'preferences', busy: false })
+  },
   editRequest() { this.stopProgress(); this.setData({ phase: 'input', busy: false }) },
-  openTrip() { wx.reLaunch({ url: '/pages/itinerary/index' }) }
+  openTrip() {
+    wx.removeStorageSync('travel-agent:planning-trip-id')
+    wx.reLaunch({ url: '/pages/itinerary/index' })
+  }
 })

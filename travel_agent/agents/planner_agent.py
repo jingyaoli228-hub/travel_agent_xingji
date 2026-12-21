@@ -88,17 +88,53 @@ def _matches_required(item: dict, required_names: List[str]) -> bool:
     return False
 
 
-def _nearest_candidate(pool: List[dict], origin: Optional[dict]) -> Optional[dict]:
+def _coordinate_distance_km(origin: Optional[dict], target: Optional[dict]) -> float:
+    if not origin or not target or any(origin.get(key) is None or target.get(key) is None for key in ("latitude", "longitude")):
+        return 0.0
+    lat1, lon1 = math.radians(float(origin["latitude"])), math.radians(float(origin["longitude"]))
+    lat2, lon2 = math.radians(float(target["latitude"])), math.radians(float(target["longitude"]))
+    a = math.sin((lat2 - lat1) / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin((lon2 - lon1) / 2) ** 2
+    return 6371 * 2 * math.asin(math.sqrt(a))
+
+
+def _nearest_candidate(pool: List[dict], origin: Optional[dict], max_cost_per_person: Optional[float] = None,
+                      min_rating: float = 0.0) -> Optional[dict]:
     if not pool:
         return None
-    if origin and origin.get("latitude") is not None and origin.get("longitude") is not None:
-        lat, lon = float(origin["latitude"]), float(origin["longitude"])
-        located = [row for row in pool if row.get("latitude") is not None and row.get("longitude") is not None]
-        if located:
-            chosen = min(located, key=lambda row: (float(row["latitude"]) - lat) ** 2 + (float(row["longitude"]) - lon) ** 2)
-            pool.remove(chosen)
-            return chosen
-    return pool.pop(0)
+    if not origin or origin.get("latitude") is None or origin.get("longitude") is None:
+        return None
+    located = [row for row in pool if row.get("latitude") is not None and row.get("longitude") is not None
+               and float(row.get("rating") or 0) >= min_rating
+               and (max_cost_per_person is None or (float(row.get("cost") or 0) > 0
+                                                     and float(row.get("cost") or 0) <= max_cost_per_person))]
+    if not located:
+        return None
+    chosen = min(located, key=lambda row: _coordinate_distance_km(origin, row))
+    # Meals should be walkable/local; do not silently pick a distant or unlocated fallback.
+    if _coordinate_distance_km(origin, chosen) > 5:
+        return None
+    pool.remove(chosen)
+    return chosen
+
+
+_EVENING_WORDS = ("夜市", "夜游", "夜遊", "夜场", "夜場", "酒吧", "夜生活")
+_PARENT_CHILDREN = {
+    "故宫": ("太和殿", "珍宝馆", "钟表馆", "钟錶館"),
+    "西湖": ("苏堤", "白堤", "断桥残雪", "雷峰塔景区"),
+}
+
+
+def _is_evening_experience(experience: dict) -> bool:
+    return any(word in str(experience.get("name") or "") for word in _EVENING_WORDS)
+
+
+def _collapse_subattractions(experiences: List[dict], keep_names: Optional[List[str]] = None) -> List[dict]:
+    parent_names = [str(row.get("name") or "") for row in experiences]
+    return [row for row in experiences if not any(
+        parent in name and any(child in str(row.get("name") or "") for child in children)
+        for parent, children in _PARENT_CHILDREN.items() for name in parent_names
+        if name == parent or parent in name
+    ) or _matches_required(row, keep_names or [])]
 
 
 def _spread_required(items: List[dict], day_numbers: List[int], daily_count: int) -> Dict[int, List[dict]]:
@@ -112,39 +148,31 @@ def _spread_required(items: List[dict], day_numbers: List[int], daily_count: int
     return distributed
 
 
-_FALLBACK_MODE = {"transit": "drive", "drive": "transit", "walk": "drive"}
-
-
 def _route(origin: str, destination: str, mode: str) -> Dict[str, Any]:
-    """Wrap `calculate_route`: real duration + a Chinese mode label.
-
-    Some regions have no TRANSIT routing coverage at all -- if the requested
-    mode returns no route, retry once with a real alternate mode before
-    falling back to a flat estimate, so we still surface an actual measured
-    travel time whenever possible.
-    """
+    """Return only a route returned by AMap; never substitute another mode or 30m."""
     result = get_tool_manager().call(
         calculate_route,
         {"origin": origin, "destination": destination, "mode": mode},
         tool_name="amap_routes.calculate_route",
     )
-    if not result.get("success", True):
-        alt_mode = _FALLBACK_MODE.get(mode.lower())
-        if alt_mode:
-            _logger.info("route lookup failed for mode=%s (%s -> %s), retrying with %s", mode, origin, destination, alt_mode)
-            result = get_tool_manager().call(
-                calculate_route,
-                {"origin": origin, "destination": destination, "mode": alt_mode},
-                tool_name="amap_routes.calculate_route",
-            )
+    requested_mode = mode.upper()
+    duration = float(result.get("duration_minutes") or 0) if result.get("success", False) else 0
+    distance = float(result.get("distance_km") or 0) if result.get("success", False) else 0
+    actual_mode = str(result.get("mode") or "").upper()
+    max_kmh = {"WALK": 6, "BICYCLE": 35, "TRANSIT": 45, "DRIVE": 130}.get(requested_mode, 45)
+    physically_plausible = not distance or duration >= distance / max_kmh * 60 * 0.95
+    if result.get("success", False) and actual_mode == requested_mode and duration > 0 and physically_plausible:
+        label = _MODE_LABELS.get(actual_mode, actual_mode)
+        return {"available": True, "duration_minutes": max(1, round(duration)), "label": label}
 
-    if result.get("success", True):
-        label = _MODE_LABELS.get(str(result.get("mode", "")).upper(), result.get("mode", mode))
-        return {"duration_minutes": max(5, round(result["duration_minutes"])), "label": label}
-
-    _logger.warning("route lookup failed (%s -> %s): %s", origin, destination, result.get("error"))
-    fallback_label = _MODE_LABELS.get(mode.upper(), mode)
-    return {"duration_minutes": 30, "label": f"{fallback_label}(路线数据获取失败，用时为预估)"}
+    reason = result.get("error") or (
+        f"路线时间与距离不匹配（{distance:.1f}km/{duration:.0f}min）" if result.get("success") and not physically_plausible
+        else "高德未返回所选交通方式的有效路线"
+    )
+    _logger.warning("route unavailable (%s -> %s, %s): %s", origin, destination, requested_mode, reason)
+    fallback_label = _MODE_LABELS.get(requested_mode, requested_mode)
+    return {"available": False, "duration_minutes": None, "schedule_buffer_minutes": 60,
+            "label": f"{fallback_label}路线待核实"}
 
 
 class PlannerAgent:
@@ -239,6 +267,10 @@ class PlannerAgent:
         wake = _hhmm_to_minutes(requirement.wake_up_time or "08:30")
         latest_return = _hhmm_to_minutes(requirement.latest_return_time or "21:30")
         num_travelers = requirement.num_travelers or 1
+        meal_budget_per_person = (
+            requirement.budget * 0.25 / max(requirement.duration_days or 1, 1) / 2 / num_travelers
+            if requirement.budget else None
+        )
 
         items: List[ItineraryItem] = []
         current_location = "酒店"
@@ -256,68 +288,100 @@ class PlannerAgent:
         morning_n = math.ceil(daily_count / 2)
         afternoon_n = daily_count - morning_n
 
-        def _add_experience(t: int, current_location: str) -> Tuple[int, str]:
+        def _add_experience(t: int, current_location: str, allow_evening: bool, deadline: int) -> Tuple[int, str]:
             nonlocal current_experience
-            e = required_pool.pop(0) if required_pool else self._next_from_pools(non_food_pool, non_food_fallback)
-            if e is None:
+            pools = [required_pool or [], non_food_pool, non_food_fallback]
+            attempts = sum(len(pool) for pool in pools)
+            while attempts:
+                attempts -= 1
+                e = None
+                for pool in pools:
+                    eligible = next((i for i, candidate in enumerate(pool) if allow_evening or not _is_evening_experience(candidate)), None)
+                    if eligible is not None:
+                        e = pool.pop(eligible)
+                        break
+                if e is None:
+                    return t, current_location
+                evening_start = max(t, 17 * 60) if _is_evening_experience(e) else t
+                if evening_start >= latest_return:
+                    return t, current_location
+                route = _route(current_location, e["location"], transport_mode) if current_experience else {
+                    "available": False, "duration_minutes": None, "schedule_buffer_minutes": 45,
+                    "label": "住宿点待确认，路线待核实",
+                }
+                distance_km = _coordinate_distance_km(current_experience, e) if current_experience else 0
+                if not route["available"] and distance_km > 15 and not _matches_required(e, requirement.requested_places or []):
+                    _logger.warning("skip distant attraction without a verified route (%s -> %s, %.1fkm)", current_location, e["name"], distance_km)
+                    continue
+                t = evening_start
+                break
+            else:
                 return t, current_location
-            route = _route(current_location, e["location"], transport_mode)
+
+            route_duration = route["duration_minutes"] if route["available"] else None
+            schedule_buffer = route_duration or route["schedule_buffer_minutes"]
+            if t + e.get("duration_minutes", 90) + schedule_buffer > deadline:
+                # Keep the full visit for a later slot/day; never push a meal late.
+                non_food_pool.insert(0, e)
+                return t, current_location
+            route_warning = None if route["available"] else "高德未返回可信路线；请核实交通，不按固定30分钟估算。"
             items.append(
                 ItineraryItem(
                     time=_minutes_to_hhmm(t), activity="attraction", location=f"{e['name']} ({e['location']})",
-                    transport=f"{route['label']} 约{route['duration_minutes']}分钟",
-                    transport_duration_minutes=route["duration_minutes"],
+                    transport=f"{route['label']} 约{route_duration}分钟" if route_duration else route["label"],
+                    transport_duration_minutes=route_duration or schedule_buffer,
                     duration_minutes=e.get("duration_minutes", 90), estimated_cost=(e.get("cost") or 0) * num_travelers,
                     reason="；".join(e.get("advantages", [])[:2]) or f"符合您的兴趣偏好（{e.get('type', '')}）。",
+                    conflict_reason=route_warning,
                     region=e.get("region") or region,
                     **_place_fields(e),
                 )
             )
             current_experience = e
-            return t + e.get("duration_minutes", 90) + route["duration_minutes"], e["location"]
+            return t + e.get("duration_minutes", 90) + schedule_buffer, e["location"]
 
         for _ in range(morning_n):
-            t, current_location = _add_experience(t, current_location)
+            t, current_location = _add_experience(t, current_location, allow_evening=False, deadline=12 * 60 + 30)
 
-        lunch_t = max(t, wake + 4 * 60, 12 * 60)
-        meal = _nearest_candidate(food_pool if food_pool else food_fallback, current_experience) or {
-            "name": "当地特色餐厅", "cost": 100, "location": requirement.destination, "type": "food",
-        }
-        route = _route(current_location, meal.get("location", requirement.destination), transport_mode)
+        lunch_t = max(min(t, 13 * 60), 11 * 60)
+        meal = _nearest_candidate(food_pool if food_pool else food_fallback, current_experience,
+                                  meal_budget_per_person, min_rating=4.2)
+        route = _route(current_location, meal["location"], transport_mode) if meal else None
         items.append(
             ItineraryItem(
-                time=_minutes_to_hhmm(lunch_t), activity="lunch", location=meal["name"],
-                transport=f"{route['label']} 约{route['duration_minutes']}分钟", duration_minutes=75,
-                transport_duration_minutes=route["duration_minutes"],
-                estimated_cost=(meal.get("cost") or 100) * num_travelers,
-                reason="；".join(meal.get("advantages", [])[:2]) or "当地推荐餐厅。",
-                **_place_fields(meal),
+                time=_minutes_to_hhmm(lunch_t), activity="lunch", location=meal["name"] if meal else "午餐待定",
+                transport=f"{route['label']} 约{route['duration_minutes']}分钟" if route else None, duration_minutes=75,
+                transport_duration_minutes=route["duration_minutes"] if route else None,
+                estimated_cost=(meal.get("cost") or 0) * num_travelers if meal else 0,
+                reason=("；".join(meal.get("advantages", [])[:2]) or "附近评分达标且符合餐饮预算的餐厅。") if meal else "附近暂无评分不低于4.2、价格有记录且符合预算的餐厅，暂留空位，不安排远点或未核价餐厅。",
+                **(_place_fields(meal) if meal else {"name": "午餐待定", "item_type": "restaurant", "place_details_status": "UNKNOWN"}),
             )
         )
         t = lunch_t + 75 + 15
-        current_location = meal.get("location", requirement.destination)
-        current_experience = meal
+        if meal:
+            current_location = meal.get("location", current_location)
+            current_experience = meal
 
         for _ in range(afternoon_n):
-            t, current_location = _add_experience(t, current_location)
+            t, current_location = _add_experience(t, current_location, allow_evening=True, deadline=18 * 60 + 30)
 
-        dinner_t = max(t, lunch_t + 4 * 60, 18 * 60)
-        meal = _nearest_candidate(food_pool if food_pool else food_fallback, current_experience) or {
-            "name": "当地特色餐厅", "cost": 100, "location": requirement.destination, "type": "food",
-        }
-        route = _route(current_location, meal.get("location", requirement.destination), transport_mode)
+        dinner_t = max(min(t, 19 * 60), 17 * 60 + 30)
+        meal = _nearest_candidate(food_pool if food_pool else food_fallback, current_experience,
+                                  meal_budget_per_person, min_rating=4.2)
+        route = _route(current_location, meal["location"], transport_mode) if meal else None
         items.append(
             ItineraryItem(
-                time=_minutes_to_hhmm(dinner_t), activity="dinner", location=meal["name"],
-                transport=f"{route['label']} 约{route['duration_minutes']}分钟", duration_minutes=90,
-                transport_duration_minutes=route["duration_minutes"],
-                estimated_cost=(meal.get("cost") or 100) * num_travelers,
-                reason="；".join(meal.get("advantages", [])[:2]) or "当地推荐餐厅，结束一天行程。",
-                **_place_fields(meal),
+                time=_minutes_to_hhmm(dinner_t), activity="dinner", location=meal["name"] if meal else "晚餐待定",
+                transport=f"{route['label']} 约{route['duration_minutes']}分钟" if route else None, duration_minutes=90,
+                transport_duration_minutes=route["duration_minutes"] if route else None,
+                estimated_cost=(meal.get("cost") or 0) * num_travelers if meal else 0,
+                reason=("；".join(meal.get("advantages", [])[:2]) or "附近评分达标且符合餐饮预算的餐厅，结束一天行程。") if meal else "附近暂无评分不低于4.2、价格有记录且符合预算的餐厅，暂留空位，不安排远点或未核价餐厅。",
+                **(_place_fields(meal) if meal else {"name": "晚餐待定", "item_type": "restaurant", "place_details_status": "UNKNOWN"}),
             )
         )
         t = dinner_t + 90
-        current_location = meal.get("location", requirement.destination)
+        if meal:
+            current_location = meal.get("location", current_location)
 
         if "购物" in (requirement.interests or []) and t + 60 <= latest_return:
             items.append(
@@ -341,9 +405,11 @@ class PlannerAgent:
             if item.region is None:
                 item.region = region
             if item.city is None:
-                item.city = requirement.destination
+                from travel_agent.place_policy import city_scope
+                item.city = city_scope(region) or requirement.destination
 
-        return DayPlan(day_number=day_number, items=items, city=requirement.destination, accommodation="hotel")
+        from travel_agent.place_policy import city_scope
+        return DayPlan(day_number=day_number, items=items, city=city_scope(region) or requirement.destination, accommodation="hotel")
 
     # -- Stage-3: rebuild only specific days, copying the rest verbatim -----
     def _rebuild_days(
@@ -367,7 +433,10 @@ class PlannerAgent:
                     if day.day_number not in target_set:
                         already_used.add(item.location.split(" (")[0])
 
-        non_food_all = [e for e in selected_experiences if e.get("type") != "food" and e.get("name") not in already_used]
+        non_food_all = _collapse_subattractions(
+            [e for e in selected_experiences if e.get("type") != "food" and e.get("name") not in already_used],
+            requirement.requested_places or [],
+        )
         food_all = [e for e in selected_experiences if e.get("type") == "food" and e.get("name") not in already_used]
         required_pool = [e for e in non_food_all if _matches_required(e, requirement.requested_places or [])]
         non_food_all = [e for e in non_food_all if e not in required_pool]
@@ -446,7 +515,8 @@ class PlannerAgent:
         Ubud with Nusa Penida" swap) without touching
         `requirement.region_preferences`, the global/persisted split. See
         `_rebuild_days`."""
-        selected_experiences = list(selected.get("experiences", [])) if selected else []
+        from travel_agent.place_policy import permitted
+        selected_experiences = [e for e in (selected or {}).get("experiences", []) if permitted(requirement, e)]
         itinerary = self._rebuild_days(
             requirement, previous_itinerary, selected_experiences, target_days, profile_hint,
             region_overrides=region_overrides,
@@ -482,7 +552,8 @@ class PlannerAgent:
         the same static heuristics, so loop 2/3 typically reproduced loop 1's
         output near-verbatim instead of actually improving on it.
         """
-        selected_experiences = list(selected.get("experiences", [])) if selected else []
+        from travel_agent.place_policy import permitted
+        selected_experiences = [e for e in (selected or {}).get("experiences", []) if permitted(requirement, e)]
         feasibility = self.check_feasibility(requirement, selected_experiences)
 
         instructions_text = " ".join(revision_instruction or [])
@@ -498,7 +569,9 @@ class PlannerAgent:
                 self._refine_reasons_with_llm(itinerary)
             return itinerary, feasibility
 
-        non_food_all = [e for e in selected_experiences if e.get("type") != "food"]
+        non_food_all = _collapse_subattractions(
+            [e for e in selected_experiences if e.get("type") != "food"], requirement.requested_places or []
+        )
         food_all = [e for e in selected_experiences if e.get("type") == "food"]
         required_pool = [e for e in non_food_all if _matches_required(e, requirement.requested_places or [])]
         non_food_all = [e for e in non_food_all if e not in required_pool]

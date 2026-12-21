@@ -10,6 +10,7 @@ logic lives in the agents, orchestration/control-flow lives here and in
 from __future__ import annotations
 
 from datetime import datetime
+import re
 from typing import Any, Dict, List
 
 from travel_agent.agents.planner_agent import PlannerAgent
@@ -124,6 +125,24 @@ def requirement_agent_node(state: AgentState) -> Dict[str, Any]:
         extra["memory_context"] = memory_context.model_dump()
 
     result = _requirement_agent.run(user_message, previous, profile_hint=profile_hint)
+    from travel_agent.place_policy import city_pair
+    import re
+    req = result.requirement
+    if user_message.startswith("请更新本次需求："):
+        for label, field in (("必去", "requested_places"), ("不想去", "excluded_places")):
+            value = re.search(label + r"：([^；。]*)", user_message)
+            if value:
+                setattr(req, field, [v.strip() for v in re.split("[、,，/]", value[1]) if v.strip() not in ("", "无")])
+    pair = city_pair(user_message.split("；")[0])
+    if not user_message or user_message.startswith("请更新本次需求：目的地：贵州；"):
+        pair = pair or city_pair("、".join(previous.region_preferences))
+    if pair:
+        req.destination = "贵州"
+        req.region_preferences = pair
+        req.region_split_confirmed = True
+        req.requested_places = [v for v in req.requested_places if v.removesuffix("市") not in pair and v not in ("贵阳凯里", "凯里路")]
+    if pair or user_message.startswith("请更新本次需求："):
+        result.summary = _requirement_agent._build_summary(req)
 
     if result.is_complete:
         assessment = _requirement_agent.assess_destination_complexity(result.requirement)
@@ -195,7 +214,8 @@ def region_confirmation_node(state: AgentState) -> Dict[str, Any]:
         else _requirement_agent.assess_destination_complexity(req)
     )
 
-    regions = _requirement_agent.parse_region_selection(message, assessment)
+    from travel_agent.place_policy import city_pair
+    regions = city_pair(message) or _requirement_agent.parse_region_selection(message, assessment)
     req.region_preferences = regions
     req.region_split_confirmed = True
     region_note = f"已为您安排区域：{'、'.join(regions)}。" if regions else "将不按区域拆分，整体安排行程。"
@@ -220,7 +240,7 @@ def user_confirmation_node(state: AgentState) -> Dict[str, Any]:
     message = state.get("user_message", "").strip()
     lower = message.lower()
 
-    if any(w in message or w in lower for w in _CONFIRM_WORDS) and not any(w in message for w in _DENY_WORDS):
+    if not message.startswith("请更新本次需求：") and any(w in message or w in lower for w in _CONFIRM_WORDS) and not any(w in message for w in _DENY_WORDS):
         req = _req_from_state(state)
         req.confirmed = True
         history = state.get("conversation_history") or []
@@ -247,7 +267,7 @@ def user_confirmation_node(state: AgentState) -> Dict[str, Any]:
     corrected_regions = None
     req = _req_from_state(state)
     assessment_data = state.get("destination_assessment")
-    if req.region_split_confirmed and assessment_data:
+    if req.region_split_confirmed and assessment_data and not message.startswith("请更新本次需求："):
         assessment = DestinationComplexityAssessment(**assessment_data)
         parsed_regions = _requirement_agent.parse_region_correction(
             message, req.region_preferences, assessment
@@ -408,7 +428,13 @@ def research_orchestrator_node(state: AgentState) -> Dict[str, Any]:
     else:
         result = _research_agent.run_full(
             req, progress_cb=progress_cb, extra_exclude=rejected_names, memory_context=memory_context,
+            session_id=state.get("session_id", ""),
         )
+    from travel_agent.place_policy import city_scope, permitted
+    result.experiences = [e for e in result.experiences if permitted(req, e.model_dump())]
+    for region in req.region_preferences:
+        if city_scope(region) and not any(e.region == region and e.type != "food" for e in result.experiences):
+            raise RuntimeError(f"未查到{region}可核实的景点，请重试或调整区域。")
     if not result.experiences:
         # A pass with zero place candidates is not a successful research
         # result.  Treating it as "done" previously surfaced an empty
@@ -437,7 +463,10 @@ def route_after_research(state: AgentState) -> str:
 # ---------------------------------------------------------------------
 def recommendation_node(state: AgentState) -> Dict[str, Any]:
     research = _research_from_state(state)
-    candidates = _research_agent.build_candidates(research)
+    candidates = _research_agent.build_candidates(
+        research, _req_from_state(state).requested_places,
+        curated=state.get("research_mode") in (None, "initial"),
+    )
     message = _research_agent.build_summary_message(candidates)
     if research.warnings:
         message += "\n\n⚠ 数据可用性：\n" + "\n".join(f"- {warning}" for warning in research.warnings)
@@ -487,6 +516,20 @@ def user_selection_node(state: AgentState) -> Dict[str, Any]:
     req = _req_from_state(state)
     candidates = state.get("candidates") or {"experiences": {}}
     all_experiences = [i for items in candidates.get("experiences", {}).values() for i in items]
+
+    # The mini program submits an explicit main-POI list together with other
+    # preferences. Names in the following "排除" clause must never be parsed
+    # as selected or as a blanket removal of the whole message.
+    explicit = re.search(r"只安排这些主景点[：:]([^。]+)", message)
+    if explicit:
+        requested = [name.strip() for name in re.split(r"[、,，]", explicit.group(1)) if name.strip()]
+        selected = [item for item in all_experiences if item.get("name") in requested]
+        response = f"已为您选定 {len(selected)} 个主景点，正在生成每日行程..."
+        return {
+            "selected_places": {"experiences": selected},
+            "stage": "planning", "current_node": "user_selection", "need_user_input": False,
+            "pending_response": response, "conversation_history": [_say(response)],
+        }
 
     is_auto = any(w in message for w in _AUTO_WORDS) or not message
     is_removal = any(w in message for w in _REMOVAL_WORDS)
@@ -805,7 +848,7 @@ def final_output_node(state: AgentState) -> Dict[str, Any]:
 
     overview = (
         f"{req.destination} {req.duration_days}天{req.num_travelers}人行程 · "
-        f"节奏：{req.pace} · 预算：{req.budget:.0f}{req.budget_currency}"
+        f"节奏：{req.pace} · 预算：{f'{req.budget:.0f}{req.budget_currency}' if req.budget is not None else '未设置'}"
         + (f"（评审得分 {report.score}/100）" if report else "")
     )
 
@@ -975,7 +1018,7 @@ def clarify_post_plan_node(state: AgentState) -> Dict[str, Any]:
     }
 
 
-def _answer_side_query(intent_data: Dict[str, Any], req: TravelRequirement) -> str:
+def _answer_side_query(intent_data: Dict[str, Any], req: TravelRequirement, state: AgentState) -> str:
     primary = intent_data.get("primary_intent")
     if primary == "QUERY_WEATHER":
         result = get_tool_manager().call(
@@ -998,7 +1041,31 @@ def _answer_side_query(intent_data: Dict[str, Any], req: TravelRequirement) -> s
         )
         return result.get("notes") or "暂无签证信息，请以官方渠道信息为准。"
     if primary == "QUERY_TRANSPORT":
-        return "交通方式请参考行程中已安排的具体路线；如需更详细的建议，请告诉我具体的出发地和目的地。"
+        from travel_agent.api.workspace import workspace_service
+        from travel_agent.workspace.service import WorkspaceNotFound
+        session_id = state.get("session_id") or ""
+        try:
+            workspace = workspace_service.get(session_id)
+        except WorkspaceNotFound:
+            return "当前行程尚未生成可核实的交通路线。"
+        message = state.get("user_message") or ""
+        match = re.search(r"第\s*([一二三四五六七八九十\d]+)\s*天", message)
+        numbers = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5, "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+        selected_day = (int(match.group(1)) if match and match.group(1).isdigit() else numbers.get(match.group(1)) if match else None)
+        days = [day for day in workspace.days if selected_day is None or day.day_number == selected_day]
+        lines = []
+        for day in days[:3]:
+            day_id = day.day_id or f"day_{day.day_number}"
+            routes = workspace_service.routes(session_id, day_id)
+            total = sum(route.duration_minutes for route in routes if route.status == "REAL_ROUTE")
+            pending = sum(route.status != "REAL_ROUTE" for route in routes)
+            hours, minutes = divmod(round(total), 60)
+            duration = f"{hours}小时{minutes}分钟" if hours else f"{minutes}分钟"
+            lines.append(f"第{day.day_number}天已核实交通约{duration}；{pending}段路线待核实。")
+            for route in routes:
+                if route.alternative_mode == "DRIVE":
+                    lines.append(f"公交约{route.duration_minutes:.0f}分钟的路段，打车约{route.alternative_duration_minutes:.0f}分钟可作备选；未自动更改行程方式。")
+        return "\n".join(lines) or "当前没有可核实的交通路线。"
     return "这个问题我暂时无法直接回答，建议出发前再确认。"
 
 
@@ -1009,7 +1076,7 @@ def side_query_node(state: AgentState) -> Dict[str, Any]:
     `post_plan_feedback` instead of touching the itinerary."""
     intent_data = state.get("intent_result") or {}
     req = _req_from_state(state)
-    answer = _answer_side_query(intent_data, req)
+    answer = _answer_side_query(intent_data, req, state)
     return {
         "stage": "post_plan_feedback",
         "current_node": "side_query",
@@ -1063,16 +1130,22 @@ def result_aggregation_node(state: AgentState) -> Dict[str, Any]:
     aggregated = state.get("aggregated_result") or {}
     summary = aggregated.get("user_visible_summary", {})
 
-    lines = ["行程已更新。"]
     changed_days = summary.get("changed_days") or []
+    lines = ["行程已更新。" if changed_days else "行程没有变化。请指定日期和要替换的地点或区域。"]
     preserved_days = summary.get("preserved_days") or []
     if changed_days:
         lines.append("已调整第" + "、".join(str(d) for d in changed_days) + "天")
     if preserved_days:
         lines.append("其他天保持不变")
     candidates = aggregated.get("new_activity_candidates") or []
+    day = ((state.get("intent_result") or {}).get("entities") or {}).get("day_index")
+    if day and not changed_days and not candidates:
+        lines.append(f"第{day}天没有新增地点。可在当天点「加地点」搜索，查看地点介绍和插入后的时间冲突。")
     if candidates:
-        lines.append(f"新增 {len(candidates)} 项活动介绍已放进行程卡片。")
+        lines.append((f"第{day}天" if day else "") + "候选介绍（以实际排入的行程为准）")
+        for row in candidates[:5]:
+            description = row.get("detailed_description") or row.get("short_description") or row.get("location") or ""
+            lines.append(f"{row.get('name', '')} · {description}")
     if aggregated.get("warnings"):
         lines.append("有行程提醒，已标在改动详情中。")
     lines.append("可继续告诉我需要调整的地方。")
@@ -1080,7 +1153,9 @@ def result_aggregation_node(state: AgentState) -> Dict[str, Any]:
 
     update: Dict[str, Any] = {}
     itinerary_data = aggregated.get("updated_itinerary")
-    if itinerary_data:
+    if itinerary_data and changed_days:
+        from travel_agent.api.workspace import workspace_service
+        workspace_service.apply_chat_plan(state["session_id"], itinerary_data.get("days", []))
         final_plan = dict(state.get("final_plan") or {})
         final_plan["itinerary"] = itinerary_data
         update["final_plan"] = final_plan

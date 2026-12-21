@@ -2,6 +2,7 @@ const api = require('../../utils/api')
 const cache = require('../../utils/trip-cache')
 const { COLOR, poiMarker, typeMarker, routeLineByMode } = require('../../utils/map-style')
 const playcards = require('../../data/beijing-top20-playcards')
+const { validRoute, minutesLabel } = require('../../utils/route-quality')
 
 const MODE = {
   WALK: { component: 'walk', label: '步行' },
@@ -47,7 +48,7 @@ Page({
     offline: false, readOnly: false, cachedAt: '',
     score: 0, qualityStatus: 'unknown', qualityIssues: [], alerts: [],
     days: [], currentDay: 0, dayEntries: [], daySummary: '', sorting: false, dragIndex: -1,
-    markers: [], polyline: [], includePoints: [], latitude: 39.9042, longitude: 116.4074,
+    markers: [], polyline: [], includePoints: [], latitude: 39.9042, longitude: 116.4074, scale: 13,
     focusItem: null, conversationOpen: false, qualityOpen: false, reorderPreview: null,
     messages: [], changes: [], emptyPrompts: [
       '北京 3 天，第一次去，想看经典景点',
@@ -72,6 +73,7 @@ Page({
   },
 
   onUnload() {
+    clearTimeout(this._routeRefreshTimer)
     if (this._networkHandler && wx.offNetworkStatusChange) wx.offNetworkStatusChange(this._networkHandler)
   },
 
@@ -99,6 +101,11 @@ Page({
       const overview = await api.getTripOverview(tripId)
       try { cache.saveTrip(overview) } catch (_) { wx.showToast({ title: '本地空间不足，当前在线行程仍可查看', icon: 'none' }) }
       this.applyOverview(overview, false)
+      clearTimeout(this._routeRefreshTimer)
+      if (overview.routes_pending && (this._routeRefreshCount || 0) < 20) {
+        this._routeRefreshCount = (this._routeRefreshCount || 0) + 1
+        this._routeRefreshTimer = setTimeout(() => this.loadOverview({ silent: true }), 3000)
+      } else if (!overview.routes_pending) this._routeRefreshCount = 0
     } catch (error) {
       if (error.statusCode === 404) {
         this.setData({ loading: false, hasTrip: false, offlineNoCache: this.data.offline })
@@ -176,8 +183,9 @@ Page({
       const transportText = (next && next.transport) || ''
       const inferredMode = /步行/.test(transportText) ? 'WALK' : /驾车|打车|出租/.test(transportText) ? 'DRIVE' : /骑行|自行车/.test(transportText) ? 'BICYCLE' : 'TRANSIT'
       const mode = MODE[(route && route.travel_mode) || inferredMode] || MODE.TRANSIT
-      const textDuration = Number((transportText.match(/(?:约|大约)?\s*(\d+)\s*分钟/) || [])[1] || 0)
-      const duration = Number((route && route.duration_minutes) || (next && next.transport_duration_minutes) || textDuration || 0)
+      const routeIsVerified = validRoute(route, item, next)
+      const samePlace = route && String(route.warning || '').includes('同一地点，无需交通')
+      const pendingLocation = route && /地点待确认|餐食地点待确认/.test(route.warning || '')
       return {
         node: Object.assign({}, item, {
           displayName: cleanName(item),
@@ -188,10 +196,10 @@ Page({
           conflictReason: item.conflict_reason || '',
           draggable: Boolean(item.place_id) && !item.user_locked && !['hotel', 'return_to_hotel'].includes(item.activity)
         }),
-        transit: (route || duration) && next ? {
+        transit: !samePlace && (route || transportText || next && next.transport_duration_minutes) && next ? {
           mode: mode.component,
-          text: `${mode.label} ${Math.round(duration || 30)} 分钟`,
-          estimated: !route || route.status !== 'REAL_ROUTE'
+          text: routeIsVerified ? `${mode.label} ${minutesLabel(route.duration_minutes)}${route.alternative_mode === 'DRIVE' ? ` · 打车约${minutesLabel(route.alternative_duration_minutes)}` : ''}` : (pendingLocation ? '地点待选，选定后计算交通时间' : `${mode.label}路线待核实`),
+          estimated: !routeIsVerified
         } : null
       }
     })
@@ -201,6 +209,7 @@ Page({
     const pointsByItem = {}
     items.forEach((item, itemIndex) => {
       if (item.latitude == null || item.longitude == null) return
+      if (item.place_details_status === 'ANCHOR_ONLY') return
       const markerId = markers.length + 1
       markerToItem[markerId] = item.item_id
       pointsByItem[item.item_id] = { latitude: Number(item.latitude), longitude: Number(item.longitude) }
@@ -215,26 +224,30 @@ Page({
     })
     const polyline = []
     routes.forEach(route => {
+      const left = items.find(item => item.item_id === route.from_item_id)
+      const right = items.find(item => item.item_id === route.to_item_id)
       let points = (route.polyline || []).map(point => ({ latitude: Number(point.lat), longitude: Number(point.lng) }))
-      if (points.length < 2 && pointsByItem[route.from_item_id] && pointsByItem[route.to_item_id]) {
-        points = [pointsByItem[route.from_item_id], pointsByItem[route.to_item_id]]
-      }
-      if (points.length >= 2) polyline.push(routeLineByMode(points, route.travel_mode, route.status))
+      if (validRoute(route, left, right)) polyline.push(routeLineByMode(points, route.travel_mode, route.status))
     })
     const mapPoints = markers.map(marker => ({ latitude: marker.latitude, longitude: marker.longitude }))
     const center = mapPoints.length ? mapPoints.reduce((sum, point) => ({
       latitude: sum.latitude + point.latitude / mapPoints.length,
       longitude: sum.longitude + point.longitude / mapPoints.length
     }), { latitude: 0, longitude: 0 }) : { latitude: this.data.latitude, longitude: this.data.longitude }
-    const walking = routes.filter(route => route.travel_mode === 'WALK').reduce((sum, route) => sum + Number(route.distance_meters || 0), 0)
-    const transportMinutes = routes.reduce((sum, route) => sum + Number(route.duration_minutes || 0), 0)
-    const summary = `${items.length} 站 · 交通约 ${Math.round(transportMinutes)} 分钟${walking ? ` · 步行 ${(walking / 1000).toFixed(1)}km` : ''}`
+    const verifiedRoutes = routes.filter(route => validRoute(route,
+      items.find(item => item.item_id === route.from_item_id), items.find(item => item.item_id === route.to_item_id)))
+    const walking = verifiedRoutes.filter(route => route.travel_mode === 'WALK').reduce((sum, route) => sum + Number(route.distance_meters || 0), 0)
+    const transportMinutes = verifiedRoutes.reduce((sum, route) => sum + Number(route.duration_minutes || 0), 0)
+    const unverified = routes.filter(route => !validRoute(route,
+      items.find(item => item.item_id === route.from_item_id), items.find(item => item.item_id === route.to_item_id)) &&
+      !String(route.warning || '').includes('同一地点，无需交通')).length
+    const summary = `${items.length} 站 · 已核实交通 ${minutesLabel(transportMinutes)}${unverified ? ` · ${unverified} 段路线待核实` : ''}${walking ? ` · 步行 ${(walking / 1000).toFixed(1)}km` : ''}`
     this._markerToItem = markerToItem
     this._offlineGeometry = { markers, polyline }
     this.setData({
       currentDay: index, dayEntries: entries, daySummary: summary,
       markers, polyline, includePoints: mapPoints, latitude: center.latitude, longitude: center.longitude,
-      focusItem: null, conversationOpen: false, qualityOpen: false
+      focusItem: null, conversationOpen: false, qualityOpen: false, scale: 13
     }, () => { if (this.data.offline || this.data.readOnly) setTimeout(() => this.drawOfflineRoute(), 30) })
   },
 
@@ -255,11 +268,14 @@ Page({
       : (this.data.days[this.data.currentDay].raw.accommodation
         ? `当天最后一站；之后可返回住宿点：${this.data.days[this.data.currentDay].raw.accommodation}`
         : '当天最后一站；可按体力安排返程或休息')
-    const rawPlay = cache.loadPlayCard(node.displayName) || playcards.find(card => node.displayName.indexOf(card.name) >= 0 || card.name.indexOf(node.displayName) >= 0)
-    const play = rawPlay ? Object.assign({}, rawPlay, {
-      sources: (rawPlay.sources || []).filter(source => source.url && source.url !== 'https://www.xiaohongshu.com/' && source.url !== 'https://www.xiaohongshu.com'),
-      sourceStatus: '内置预置卡 · 外部来源待核验', after: afterText
-    }) : null
+    const rawPlay = (node.place_id && wx.getStorageSync('travel-agent:visit:' + node.place_id)) ||
+      cache.loadPlayCard(node.displayName) || (/北京/.test(node.city || this.data.title) && playcards.find(card => node.displayName === card.name))
+    const play = Object.assign({ why: node.reason || '根据地点资料加入当天行程。', mustSee: [], skippable: [], tips: [], route: [] }, rawPlay || {}, {
+      sources: ((rawPlay && rawPlay.sources) || []).filter(source => source.url && source.url !== 'https://www.xiaohongshu.com/' && source.url !== 'https://www.xiaohongshu.com'),
+      sourceStatus: rawPlay && rawPlay.sourceStatus || '地点信息待核验', after: afterText,
+      photos: [], guide: [], guideLoading: Boolean(node.place_id),
+      guideMessage: node.place_id ? '' : '暂无可核验的地点编号，入口、停车场及历史资料暂未提供。'
+    })
     this.setData({
       focusItem: Object.assign({}, node, {
         play: play || null,
@@ -267,6 +283,32 @@ Page({
       }),
       conversationOpen: false, qualityOpen: false, level: 'half'
     })
+    if (node.latitude != null && node.longitude != null) {
+      this.setData({ latitude: Number(node.latitude), longitude: Number(node.longitude), includePoints: [], scale: 16 })
+    }
+    if (play && node.place_id) {
+      api.getPlaceGuide(node.place_id).then(result => {
+        if (!this.data.focusItem || this.data.focusItem.item_id !== node.item_id) return
+        const details = result.details || {}
+        const photos = (details.photos || []).filter(Boolean)
+        const guide = [
+          { label: '地址', value: details.address || '暂未核实' },
+          { label: '开放时间', value: (details.opening_hours || []).join('；') || '暂未核实，请以景区官方公告为准' },
+          { label: '类别', value: details.primary_category || (details.types || []).join('、') || '暂未核实' },
+          { label: '电话', value: details.phone_number || '暂未核实' },
+          { label: '入口 / 停车 / 子景点 / 出口 / 历史', value: '当前地点数据源未提供可核验资料，暂不编造；请查看景区官方攻略。' }
+        ]
+        this.setData({ 'focusItem.play': Object.assign({}, this.data.focusItem.play, {
+          photos, guide, guideLoading: false,
+          guideMessage: photos.length ? '' : '地图数据源暂无照片；攻略字段仅展示已核实信息。',
+          sourceStatus: result.source || '地点数据源'
+        }) })
+      }).catch(() => {
+        if (this.data.focusItem && this.data.focusItem.item_id === node.item_id) {
+          this.setData({ 'focusItem.play.guideLoading': false, 'focusItem.play.guideMessage': '地点攻略暂时加载失败，入口、停车及历史信息未核实。' })
+        }
+      })
+    }
     if (play) {
       api.listXhsImports().then(result => {
         const imported = (result.imports || []).flatMap(row => ((row.parsed || {}).places || []).map(place => ({ place, row })))
@@ -444,23 +486,21 @@ Page({
   async onSend(event) {
     const value = event.detail.value
     if (!value || this.data.readOnly || this.data.sending) return
-    if (/xhslink|xiaohongshu|小红书/.test(value) || value.length > 180) {
-      wx.setStorageSync('travel-agent:xhs-draft', value)
-      wx.navigateTo({ url: '/pages/xhs-import/index' })
-      return
-    }
     const messages = this.data.messages.concat({ role: 'user', content: value })
     this.setData({ messages, conversationOpen: true, level: 'full', sending: true })
     try {
       const userId = wx.getStorageSync('travel-agent:user-id') || this.data.tripId
+      const beforeVersion = this.data.planVersion
       const result = await api.postChat(this.data.tripId, value, userId)
+      await this.loadOverview({ silent: true })
+      const changed = this.data.planVersion > beforeVersion
       const latestDiff = (result.data && result.data.latest_diff) || {}
       this.setData({
         latestDiff,
-        messages: this.data.messages.concat({ role: 'assistant', content: result.response || '行程已更新。' })
+        messages: this.data.messages.concat({ role: 'assistant', content: !changed && /^行程已更新/.test(result.response || '')
+          ? '暂未看到行程变化，请刷新核对或指定要修改的日期和地点。' : result.response || '未收到修改结果，请刷新核对。' })
       })
-      await this.loadOverview({ silent: true })
-      this.selectComponent('#toast').show({ text: '已根据对话更新行程', payload: { undo: true } })
+      if (changed) this.selectComponent('#toast').show({ text: '已根据对话更新行程', payload: { undo: true } })
     } catch (error) {
       this.setData({ messages: this.data.messages.concat({ role: 'assistant', content: `修改失败：${error.message}` }) })
     } finally {

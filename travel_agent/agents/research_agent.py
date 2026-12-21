@@ -435,12 +435,16 @@ class ResearchOrchestratorAgent:
         limit: int = 6,
         region: Optional[str] = None,
     ) -> List[TravelExperience]:
+        from travel_agent.place_policy import city_scope, permitted
+        scope = city_scope(region)
+        if scope:
+            query = query.replace(f"{req.destination} {region}", scope)
         exclude_set = set(exclude or [])
         raw = get_tool_manager().call(
             search_places,
             {
                 "query": query,
-                "location": req.destination,
+                "location": scope or req.destination,
                 "place_type": place_type,
                 "limit": limit + len(exclude_set),
             },
@@ -454,11 +458,16 @@ class ResearchOrchestratorAgent:
         for item in raw:
             name = item.get("name", "")
             if (
-                name in exclude_set
+                not permitted(req, item)
+                or (scope and (name in ("凯里路", "贵阳路") or scope not in str(item.get("address") or "")))
+                or name in exclude_set
                 or any(term and term in name for term in exclude_set)
                 or _is_auxiliary_place(name)
                 or len(results) >= limit
             ):
+                continue
+            rating = float(item.get("rating") or 0)
+            if tag == "food" and rating < 4.2:
                 continue
             # Bulk discovery intentionally uses the search response only.
             # Fetching details for every one of 50+ candidates both adds no
@@ -476,10 +485,11 @@ class ResearchOrchestratorAgent:
                     location=item.get("address") or req.destination or "",
                     address=item.get("address"),
                     place_id=item.get("place_id"),
+                    parent_place_id=item.get("parent_place_id"),
                     latitude=coordinates.get("lat"),
                     longitude=coordinates.get("lng"),
                     region=region,
-                    rating=item.get("rating", 0.0),
+                    rating=rating,
                     popularity=_popularity_from_review_count(item.get("user_rating_count", 0)),
                     duration_minutes=_TYPE_DURATION_MIN.get(tag, 90),
                     cost=cost,
@@ -501,6 +511,9 @@ class ResearchOrchestratorAgent:
         requested = [(_normalized_place_name(name), _place_topic_aliases(name)) for name in req.requested_places]
         for item in experiences:
             key = _normalized_place_name(item.name)
+            from travel_agent.place_policy import permitted
+            if not permitted(req, item.model_dump()):
+                continue
             if not key or key in seen_names or _is_auxiliary_place(item.name):
                 continue
             if any(term and term in key for term in excluded):
@@ -655,16 +668,16 @@ class ResearchOrchestratorAgent:
         return WeatherInfo(destination=req.destination, forecast=days, summary=summary)
 
     def _hotel_worker(self, req: TravelRequirement) -> List[HotelOption]:
-        raw = get_tool_manager().call(
-            search_places,
-            {"query": f"{req.destination} 酒店", "place_type": "lodging", "limit": 3},
-            tool_name="amap_places.search_places",
-        )
+        from travel_agent.workspace.service import workspace_service
+        raw = workspace_service.discover_stays_and_dining(req.destination or "", "hotel", req.budget_tier or "mid")
         if raw and raw[0].get("success") is False:
             _logger.warning("Hotel worker failed: %s", raw[0].get("error"))
             return []
         hotels = []
-        for item in raw:
+        for item in sorted(raw, key=lambda row: float(row.get("rating") or 0), reverse=True):
+            rating = float(item.get("rating") or 0)
+            if rating < 4.2 or not item.get("place_id"):
+                continue
             hotels.append(
                 HotelOption(
                     name=item["name"],
@@ -674,10 +687,12 @@ class ResearchOrchestratorAgent:
                     star_rating=None,
                     price_per_night=None,
                     price_source=None,
-                    rating=item.get("rating", 0.0),
-                    highlights=[],
+                    rating=rating,
+                    highlights=[f"高德评分 {rating:.1f}/5", "未接入实时房价，预订前需按日期核实总价"],
                 )
             )
+            if len(hotels) >= 3:
+                break
         return hotels
 
     def _transport_worker(self, req: TravelRequirement) -> List[TransportOption]:
@@ -706,44 +721,43 @@ class ResearchOrchestratorAgent:
 
     def _web_research_worker(self, req: TravelRequirement) -> tuple[List[Source], Optional[str]]:
         keywords = list(req.interests or []) + list(req.experience_preferences or [])
-        results = get_tool_manager().call(
-            search_travel_guides,
-            {"destination": req.destination, "keywords": keywords, "platform": "web", "limit": 3},
-            tool_name="search.search_travel_guides",
-        )
+        from travel_agent.tools.web_guides import search_public_guides
+        results = search_public_guides(req.destination or "", keywords, limit=3)
         if results and results[0].get("success") is False:
             _logger.info("Web guide search unavailable: %s", results[0].get("error"))
             return [], f"网页攻略搜索不可用：{results[0].get('error')}"
         return ([Source(title=r["title"], url=r["url"] or "",
                         source_type="web", snippet=r.get("snippet")) for r in results], None)
 
-    def _social_research_worker(self, req: TravelRequirement) -> tuple[List[Source], Optional[str]]:
-        """Real 小红书 search via `opencli` + the user's logged-in Chrome
-        (`XiaohongshuSearcher`, `tools/xhs_search.py`) -- replaces the old
-        Agent Reach `search_travel_guides(platform="xiaohongshu")` path, which
-        always failed (no `xhs` CLI installed). Issues a single combined query
-        (destination + top interest/experience tag) to stay inside the
-        research time budget; `run_feedback` uses the fuller query set when a
-        user explicitly asks for more/different content."""
+    def _social_research_worker(self, req: TravelRequirement, session_id: str = "") -> tuple[List[Source], Optional[str]]:
+        """Use the authenticated browser when ready; preserve cited fallback."""
+        if session_id:
+            from travel_agent.tools import xhs_direct
+
+            query = f"{req.destination or ''} 旅游攻略 行程路线".strip()
+            direct = xhs_direct.wait_for_trip(session_id, query)
+            if direct.get("state") == "done" and direct.get("notes"):
+                return ([
+                    Source(
+                        title=row["title"], url=row["url"],
+                        source_type="xiaohongshu", snippet=row.get("author") or "小红书实时搜索",
+                    )
+                    for row in direct["notes"] if row.get("title") and row.get("url")
+                ], None)
+        from travel_agent.tools.web_guides import search_indexed_xhs
         interests = list(req.experience_preferences or []) + list(req.interests or [])
-        query = self._xhs.build_interest_queries(req.destination or "", interests)[0]
-        results = get_tool_manager().call(
-            self._xhs.search,
-            {"keyword": query, "limit": 5},
-            tool_name="xhs_search.search",
-        )
-        if results and results[0].get("success") is False:
-            _logger.info("Xiaohongshu search unavailable: %s", results[0].get("error"))
-            return [], f"小红书实时搜索不可用：{results[0].get('error')}"
+        results = search_indexed_xhs(req.destination or "", interests, limit=5)
+        if not results:
+            return [], "公开索引未找到可核实的小红书笔记；可继续使用普通网页攻略"
         return ([
             Source(
-                title=r["title"] + (f"（{r['author']}，{r['likes']} 赞）" if r.get("author") else ""),
-                url=r["url"] or "",
+                title=r["title"] + "（公开索引）",
+                url=r["url"],
                 source_type="xiaohongshu",
-                snippet=r.get("content"),
+                snippet=r.get("snippet"),
             )
             for r in results
-        ], None)
+        ], "小红书实时搜索暂不可用；当前结果来自公开搜索索引")
 
     def _flight_worker(self, req: TravelRequirement) -> List[FlightOption]:
         base_price = 2200.0
@@ -1139,7 +1153,14 @@ class ResearchOrchestratorAgent:
             )
         experiences = self._dedupe_candidate_pool(experiences, req)
         self.enrich_activity_cards(experiences, req)
-        return self._curate_candidates_with_agent(experiences, req)
+        curated = self._curate_candidates_with_agent(experiences, req)
+        from travel_agent.place_policy import city_scope
+        for region in regions:
+            if city_scope(region):
+                local = [e for e in experiences if e.region == region and e.type != "food"]
+                if local and not any(e.region == region and e.type != "food" for e in curated):
+                    curated.insert(0, local[0])
+        return curated
 
     def run_full(
         self,
@@ -1147,6 +1168,7 @@ class ResearchOrchestratorAgent:
         progress_cb: Optional[Callable[[str, str], None]] = None,
         extra_exclude: Optional[List[str]] = None,
         memory_context: Optional[MemoryContext] = None,
+        session_id: str = "",
     ) -> ResearchResult:
         """Run every worker relevant to the requirement (full research pass).
 
@@ -1172,7 +1194,7 @@ class ResearchOrchestratorAgent:
         workers: Dict[str, Callable[[], Any]] = {
             "amap_places": lambda: self._places_worker(req, extra_exclude=extra_exclude, memory_context=memory_context),
             "web_guides": lambda: self._web_research_worker(req),
-            "xiaohongshu": lambda: self._social_research_worker(req),
+            "xiaohongshu": lambda: self._social_research_worker(req, session_id),
             "visa": lambda: self._visa_worker(req),
             "weather": lambda: self._weather_worker(req, start, end),
             "routes": lambda: self._transport_worker(req),
@@ -1208,6 +1230,21 @@ class ResearchOrchestratorAgent:
         destination_info = self._destination_info(req, experiences, weather, web_notes + social_notes)
 
         all_sources = [e.source for e in experiences] + web_notes + social_notes
+        from travel_agent.knowledge_base.guides import merge_evidence
+        guide_evidence = merge_evidence(req.destination or "", web_notes + social_notes)
+        niche_queries = [f"{req.destination} {row['name']}" for row in guide_evidence["niche_pois"][:3]]
+        niche_queries.append(f"{req.destination} 小众艺术街区")
+        niche_found: List[TravelExperience] = []
+        known_names = {e.name for e in experiences}
+        for query in niche_queries[:4]:
+            for item in self._experience_worker(req, "local_life", query, None, limit=4):
+                if item.name not in known_names:
+                    item.popularity_level = "niche"
+                    niche_found.append(item)
+                    known_names.add(item.name)
+        if niche_found:
+            self.enrich_activity_cards(niche_found, req)
+            experiences.extend(niche_found)
         if visa_info.notes:
             all_sources.append(Source(title="签证信息", url="https://mock-visa-data.example.com", source_type="mock"))
 
@@ -1215,6 +1252,7 @@ class ResearchOrchestratorAgent:
             destination_info=destination_info, visa_info=visa_info, weather=weather, flights=flights,
             hotels=hotels, experiences=experiences, transportation=transportation,
             web_notes=web_notes, social_notes=social_notes, sources=all_sources,
+            **guide_evidence,
             warnings=[warning for warning in (web_warning, social_warning) if warning] + [
                 "签证信息当前是占位数据，不能作为出入境依据。",
                 "航班和价格当前是规则估算，并非实时航班 API 数据。",
@@ -1397,11 +1435,16 @@ class ResearchOrchestratorAgent:
         return selected
 
     # -- Candidate presentation (folded in from the old RecommendationAgent) --
-    def build_candidates(self, research: ResearchResult) -> Dict[str, Dict[str, List[dict]]]:
+    def build_candidates(self, research: ResearchResult, required_names: Optional[List[str]] = None,
+                         curated: bool = True) -> Dict[str, Dict[str, List[dict]]]:
         """Return `{"experiences": {type: [candidate,...]}}`."""
+        from travel_agent.knowledge_base.candidate_channels import select_main_candidates
         by_type: Dict[str, List[dict]] = {}
-        for e in research.experiences:
-            by_type.setdefault(e.type, []).append(e.model_dump())
+        city = research.destination_info.name if research.destination_info else ""
+        rows = (select_main_candidates(research.experiences, city, research.niche_pois, required_names)
+                if curated and city in ("北京", "杭州") else [e.model_dump() for e in research.experiences])
+        for row in rows:
+            by_type.setdefault(row["type"], []).append(row)
         return {"experiences": by_type}
 
     def build_summary_message(self, candidates: Dict[str, Dict[str, List[dict]]]) -> str:

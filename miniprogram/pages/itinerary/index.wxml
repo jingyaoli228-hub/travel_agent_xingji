@@ -1,9 +1,10 @@
 <view class="itinerary-page">
 <map wx:if="{{hasTrip && !offline && !readOnly}}" class="itinerary-map"
-    latitude="{{latitude}}" longitude="{{longitude}}" scale="13"
+    latitude="{{latitude}}" longitude="{{longitude}}" scale="{{scale}}"
     markers="{{markers}}" polyline="{{polyline}}" include-points="{{includePoints}}" bindmarkertap="onMarker"
     bindtap="openAddPlace" bindpoitap="openAddPlace"
     enable-3D="{{false}}" show-location="{{false}}"></map>
+<view wx:if="{{hasTrip && !offline && !readOnly}}" class="route-legend"><text><i class="route-legend__walk"></i>步行</text><text><i class="route-legend__transit"></i>公交/地铁</text><text><i class="route-legend__drive"></i>打车</text><text><i class="route-legend__bike"></i>骑行</text></view>
 <canvas wx:if="{{hasTrip && (offline || readOnly)}}" canvas-id="offlineRouteCanvas" class="offline-canvas"></canvas>
 <view wx:if="{{!hasTrip}}" class="empty-map"></view>
 
@@ -80,9 +81,14 @@
       expanded="{{level==='full'}}" play-duration="{{focusItem.durationLabel}}" steps="{{focusItem.steps}}"
       bind:expand="onExpandNode" bind:close="onCloseNode" bind:action="onNodeAction">
       <view slot="play" wx:if="{{focusItem.play}}" class="play-extra">
+        <scroll-view wx:if="{{focusItem.play.photos.length}}" class="play-extra__photos" scroll-x><image wx:for="{{focusItem.play.photos}}" wx:key="*this" class="play-extra__photo" src="{{item}}" mode="aspectFill" lazy-load></image></scroll-view>
+        <view wx:if="{{focusItem.play.guideLoading}}" class="play-extra__source">正在加载地点照片与攻略资料…</view>
+        <view wx:if="{{focusItem.play.guide.length}}" class="play-extra__guide"><view class="play-extra__guide-title">地点攻略 · {{focusItem.play.sourceStatus}}</view><view wx:for="{{focusItem.play.guide}}" wx:key="label" class="play-extra__guide-row"><text>{{item.label}}</text><text>{{item.value}}</text></view></view>
+        <view wx:if="{{focusItem.play.guideMessage}}" class="play-extra__source">{{focusItem.play.guideMessage}}</view>
         <view class="play-extra__why"><text>为什么给你排</text>{{focusItem.play.why}}</view>
-        <view class="play-extra__cols"><view><text>必看</text>{{focusItem.play.mustSee.join('、')}}</view><view><text>可跳过</text>{{focusItem.play.skippable.join('、')}}</view></view>
-        <view class="play-extra__tip">避坑：{{focusItem.play.tips.join('；')}}</view>
+        <view class="play-extra__tip" wx:for="{{focusItem.play.mustSee}}" wx:key="*this">重点看 · {{item}}</view>
+        <view class="play-extra__tip" wx:for="{{focusItem.play.skippable}}" wx:key="*this">可跳过 · {{item}}</view>
+        <view class="play-extra__tip" wx:for="{{focusItem.play.tips}}" wx:key="*this">{{item}}</view>
         <view class="play-extra__after"><text>出来之后</text>{{focusItem.play.after}}</view>
         <view class="play-extra__source">资料更新于 {{focusItem.play.updatedAt}} · {{focusItem.play.sourceStatus}}</view>
         <view class="play-extra__actions"><view bindtap="expandPlay">展开到行程</view><view wx:if="{{focusItem.play.sources.length}}" data-url="{{focusItem.play.sources[0].url}}" bindtap="copyPlaySource">看原笔记 {{focusItem.play.sources.length}} 篇</view></view>

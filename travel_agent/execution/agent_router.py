@@ -130,7 +130,12 @@ class AgentRouter:
                     research = self._research_agent.run_expansion(
                         requirement, research, categories, region=search_region, region_candidate=region_candidate,
                     )
-                    selected, picked = _extend_selection(selected, research, categories, intent.entities.quantity)
+                    pool = research
+                    if intent.entities.target_region:
+                        pool = research.model_copy(update={"experiences": [
+                            e for e in research.experiences if e.region == intent.entities.target_region
+                        ]})
+                    selected, picked = _extend_selection(selected, pool, categories, intent.entities.quantity)
                     new_candidates.extend(picked)
                     step_results.append(
                         StepResult(step=step.step, agent=step.agent, action=step.action, output={"new_activity_count": len(picked)})
@@ -152,6 +157,11 @@ class AgentRouter:
                     # the Pattern layer, but an LLM-sourced entities object
                     # might not carry that default, so `target_region` alone
                     # is also sufficient to choose the partial path here.
+                    if target_region and (not target_days or not any(
+                        e.get("region") == target_region and e.get("type") != "food"
+                        for e in selected.get("experiences", [])
+                    )):
+                        raise ValueError("未找到原区域对应日期或目标区域的可用景点")
                     if itinerary is not None and target_days and (intent.entities.preserve_other_days or target_region):
                         region_overrides = {d: target_region for d in target_days} if target_region else None
                         itinerary = self._planner_agent.run_partial(
@@ -166,7 +176,7 @@ class AgentRouter:
                         )
                     else:
                         itinerary, _feasibility = self._planner_agent.run(
-                            requirement, selected, research, previous_itinerary=itinerary, profile_hint=profile_hint,
+                            requirement, selected, research, previous_itinerary=None, profile_hint=profile_hint,
                         )
                     step_results.append(
                         StepResult(step=step.step, agent=step.agent, action=step.action, output={"day_count": len(itinerary.days)})
