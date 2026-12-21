@@ -7,6 +7,8 @@
 .xj-empty__k{font-size:var(--xj-font-mini);letter-spacing:4rpx;opacity:.9}
 .xj-empty__title{font-size:var(--xj-font-h1);font-weight:700;margin-top:12rpx}
 .xj-empty__sub{font-size:var(--xj-font-caption);opacity:.92;margin-top:8rpx}
-.xj-empty__chips{display:flex;flex-wrap:wrap;gap:16rpx;margin-top:28rpx}
+.xj-empty__hint{margin-top:24rpx;font-size:var(--xj-font-sm);color:var(--xj-text2)}
+.xj-empty__chips{display:flex;flex-wrap:wrap;gap:16rpx;margin-top:16rpx}
+.xj-empty__chips .xj-empty__chip--pressed{background:var(--xj-primary-light);border-color:var(--xj-primary)}
 .xj-empty__chip{display:flex;align-items:center;gap:8rpx;height:68rpx;padding:0 24rpx;border-radius:var(--xj-radius-pill);background:var(--xj-card);border:2rpx solid var(--xj-line);font-size:var(--xj-font-sm);color:var(--xj-text);--xj-icon-size:26rpx}
 .xj-empty__acts{margin-top:28rpx}
