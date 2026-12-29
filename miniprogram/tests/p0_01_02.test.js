@@ -121,6 +121,37 @@ test('museum off is independent of heritage and removes museums from automatic c
   assert.equal(page.data.candidates[0].name,'下司古镇')
 })
 
+test('recommended selection reserves regional highlights despite rating imbalance', () => {
+  const {page}=mount([])
+  const candidates=['甲秀楼','黔灵山公园','普通公园','街区','下司古镇','西江千户苗寨'].map((name,i)=>({
+    name,region:i<4?'贵阳':'凯里',choice:'want',rating:i<4?5:3
+  }))
+  page.setData({candidates,capacity:4,requirement:{region_preferences:['贵阳','凯里']}})
+  page.applyRecommendedSelection()
+  assert.deepEqual(Array.from(page.data.selectedPlaces,x=>x.name).sort(),['甲秀楼','黔灵山公园','下司古镇','西江千户苗寨'].sort())
+})
+
+test('day sheet returns to previous scroll position and ignores horizontal swipes', () => {
+  let sheet
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../components/xj-bottom-sheet/index.js'),'utf8'),
+    {Component:x=>{sheet=x},wx:{nextTick:f=>f()}})
+  const ctx={...sheet.methods,_winH:800,_rpx:0.5,_day:0,data:{level:'half',dayIndex:0,topOffset:60,halfRatio:0.7*740/800,peekHeight:340,y:222},
+    setData(d,cb){Object.assign(this.data,d);if(cb)cb()}}
+  assert.ok(Math.abs(ctx.snaps().half-222)<0.1)
+  ctx.remember({detail:{scrollTop:513}})
+  for(const detail of [true,false]){
+    ctx.data.detail=detail
+    sheet.observers['detail, dayIndex'].call(ctx,detail,0)
+    assert.equal(ctx.data.offset,detail?0:513)
+    ctx.remember({detail:{scrollTop:111}})
+  }
+  ctx.onStart({touches:[{clientX:100,clientY:300}]})
+  ctx.onMove({touches:[{clientX:200,clientY:298}]})
+  assert.equal(ctx.data.y,222)
+  ctx.onMove({touches:[{clientX:105,clientY:180}]})
+  assert.equal(ctx.data.y,102)
+})
+
 test('opening a card again reads newly published notes', async () => {
   const guide = {visitor_notes:[]}
   const {page} = mount([], {guide})

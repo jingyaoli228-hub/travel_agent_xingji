@@ -48,6 +48,7 @@ class ItineraryItem(BaseModel):
 
 class DayPlan(BaseModel):
     day_number: int
+    departure_cutoff: Optional[str] = None
     date: Optional[str] = None
     items: List[ItineraryItem] = Field(default_factory=list)
     city: Optional[str] = None

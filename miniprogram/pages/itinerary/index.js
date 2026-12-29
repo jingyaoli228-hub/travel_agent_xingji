@@ -48,7 +48,7 @@ Page({
   },
   data: {
     tripId: '', navH: 64, loading: true, hasTrip: false, sending: false, offlineNoCache: false,
-    title: '行迹', subtitle: '', planVersion: 0, level: 'peek',
+    title: '行迹', subtitle: '', planVersion: 0, level: 'half', windowHeight: 800,
     offline: false, readOnly: false, cachedAt: '',
     score: 0, qualityStatus: 'unknown', qualityIssues: [], alerts: [],
     days: [], currentDay: 0, dayEntries: [], daySummary: '', sorting: false, dragIndex: -1,
@@ -63,7 +63,7 @@ Page({
 
   onLoad() {
     const tripId = tripIdFromStorage()
-    this.setData({ tripId })
+    this.setData({ tripId, windowHeight:(wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync()).windowHeight })
     this._networkHandler = status => this.onNetworkChange(status.isConnected)
     wx.onNetworkStatusChange(this._networkHandler)
     wx.getNetworkType({
@@ -142,7 +142,7 @@ Page({
       raw: day
     }))
     const todayIndex = days.findIndex(day => day.today)
-    const currentDay = todayIndex >= 0 ? todayIndex : Math.min(this.data.currentDay, Math.max(days.length - 1, 0))
+    const currentDay = !this.data.hasTrip && todayIndex >= 0 ? todayIndex : Math.min(this.data.currentDay, Math.max(days.length - 1, 0))
     const quality = overview.quality || {}
     this._overview = overview
     this.setData({
@@ -164,7 +164,7 @@ Page({
       cachedAt: fromCache && overview.cached_at ? this.formatCacheTime(overview.cached_at) : '',
       readOnly: this.data.offline || fromCache || overview.status === 'traveled',
       offlineNoCache: false
-    }, () => this.renderDay(currentDay))
+    }, () => { if (!this.data.focusItem) this.renderDay(currentDay) })
   },
 
   formatCacheTime(timestamp) {
@@ -234,6 +234,14 @@ Page({
       if (validRoute(route, left, right)) polyline.push(routeLineByMode(points, route.travel_mode, route.status))
     })
     const mapPoints = markers.map(marker => ({ latitude: marker.latitude, longitude: marker.longitude }))
+    const bounds = mapPoints.slice()
+    polyline.forEach(line => (line.points || []).forEach(point => bounds.push(point)))
+    if (bounds.length > 1) {
+      const xs = bounds.map(p => p.longitude), ys = bounds.map(p => p.latitude)
+      const left = Math.min(...xs), right = Math.max(...xs), top = Math.max(...ys), bottom = Math.min(...ys)
+      const dx = Math.max(0.002, (right-left)*0.12), dy = Math.max(0.002, (top-bottom)*0.24)
+      mapPoints.push({latitude:top+dy,longitude:left-dx},{latitude:bottom-dy,longitude:right+dx})
+    }
     const center = mapPoints.length ? mapPoints.reduce((sum, point) => ({
       latitude: sum.latitude + point.latitude / mapPoints.length,
       longitude: sum.longitude + point.longitude / mapPoints.length
@@ -251,7 +259,7 @@ Page({
     this.setData({
       currentDay: index, dayEntries: entries, daySummary: summary,
       markers, polyline, includePoints: mapPoints, latitude: center.latitude, longitude: center.longitude,
-      focusItem: null, conversationOpen: false, qualityOpen: false, scale: 13
+      focusItem: null, conversationOpen: false, qualityOpen: false, scale: 11
     }, () => { if (this.data.offline || this.data.readOnly) setTimeout(() => this.drawOfflineRoute(), 30) })
   },
 
@@ -265,6 +273,10 @@ Page({
     const entry = this.data.dayEntries.find(row => row.node.item_id === itemId)
     if (!entry) return
     const node = entry.node
+    if (!this.data.focusItem) {
+      const {level,latitude,longitude,scale,includePoints,currentDay} = this.data
+      this._beforeCard = {level,latitude,longitude,scale,includePoints,currentDay}
+    }
     const entryIndex = this.data.dayEntries.findIndex(row => row.node.item_id === itemId)
     const nextEntry = this.data.dayEntries[entryIndex + 1]
     const afterText = nextEntry
@@ -288,7 +300,7 @@ Page({
       conversationOpen: false, qualityOpen: false, level: 'half'
     })
     if (node.latitude != null && node.longitude != null) {
-      this.setData({ latitude: Number(node.latitude), longitude: Number(node.longitude), includePoints: [], scale: 16 })
+      this.setData({ latitude: Number(node.latitude), longitude: Number(node.longitude), includePoints: [], scale: 13 })
     }
     if (play && node.place_id) {
       api.getPlaceGuide(node.place_id).then(result => {
@@ -329,7 +341,11 @@ Page({
     }
   },
 
-  onCloseNode() { this.setData({ focusItem: null }) },
+  onCloseNode() {
+    const saved = this._beforeCard
+    this.setData({ ...(saved && saved.currentDay === this.data.currentDay ? saved : {}), focusItem:null })
+    this._beforeCard = null
+  },
   onExpandNode(event) { this.setData({ level: event.detail.expanded ? 'full' : 'half' }) },
   async onNodeAction(event) {
     if (this.data.readOnly) return
@@ -572,7 +588,7 @@ Page({
     const minLat = Math.min(...lats); const maxLat = Math.max(...lats); const minLng = Math.min(...lngs); const maxLng = Math.max(...lngs)
     const project = point => ({
       x: 32 + (Number(point.longitude) - minLng) / Math.max(maxLng - minLng, 0.0001) * (width - 64),
-      y: 120 + (maxLat - Number(point.latitude)) / Math.max(maxLat - minLat, 0.0001) * Math.max(height * 0.42, 180)
+      y: this.data.navH + 18 + (maxLat - Number(point.latitude)) / Math.max(maxLat - minLat, 0.0001) * Math.max((height - this.data.navH) * 0.30 - 36, 1)
     })
     this._offlineGeometry.polyline.forEach(line => {
       const points = line.points || []; if (points.length < 2) return

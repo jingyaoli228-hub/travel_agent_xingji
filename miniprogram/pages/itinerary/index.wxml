@@ -1,5 +1,5 @@
 <view class="itinerary-page">
-<map wx:if="{{hasTrip && !offline && !readOnly}}" class="itinerary-map"
+<map wx:if="{{hasTrip && !offline && !readOnly}}" class="itinerary-map" style="top:{{navH}}px;height:{{level==='peek'?'calc(100vh - 340rpx - '+navH+'px)':(windowHeight-navH)*0.3+'px'}}"
     latitude="{{latitude}}" longitude="{{longitude}}" scale="{{scale}}"
     markers="{{markers}}" polyline="{{polyline}}" include-points="{{includePoints}}" bindmarkertap="onMarker"
     bindtap="openAddPlace" bindpoitap="openAddPlace"
@@ -30,7 +30,7 @@
   </view>
 
   <xj-bottom-sheet wx:if="{{hasTrip}}" level="{{level}}" top-offset="{{navH}}" scroll-disabled="{{sorting}}"
-    header-height="{{offline ? 224 : 208}}" bind:change="onLevel">
+    half-ratio="{{0.7*(1-navH/windowHeight)}}" peek-height="{{340}}" day-index="{{currentDay}}" detail="{{!!focusItem}}" header-height="{{offline ? 280 : 264}}" bind:change="onLevel">
     <view slot="header" class="sheet-header">
       <xj-day-tabs days="{{days}}" current="{{currentDay}}" bind:change="onDay"></xj-day-tabs>
       <view class="sheet-header__summary">{{daySummary}}</view>

@@ -648,7 +648,9 @@ Page({
       return
     }
     const remaining = this.data.candidates.filter(item => item.choice !== 'must' && item.choice !== 'exclude')
-    const ranked = remaining.sort((a, b) => Number(b.rating || 0) - Number(a.rating || 0))
+    const anchors = ['黔灵山公园','西江千户苗寨','甲秀楼','下司古镇','凯里市苗侗风情园','青云市集']
+    const priority = item => item.choice === 'optional' ? 100 : anchors.includes(item.name) ? anchors.indexOf(item.name) : 20
+    const ranked = remaining.sort((a, b) => priority(a)-priority(b) || Number(b.rating || 0) - Number(a.rating || 0))
     const room = this.data.capacity - must.length
     const desiredNiche = Math.max(0, Math.round(this.data.capacity * 0.45) - must.filter(item => item.selection_channel === 'niche').length)
     const niche = ranked.filter(item => item.selection_channel === 'niche').slice(0, desiredNiche)
@@ -656,11 +658,19 @@ Page({
     const selectedNames = new Set(must.concat(mainstream, niche).map(item => item.name))
     const extras = ranked.filter(item => !selectedNames.has(item.name)).slice(0, Math.max(0, room - mainstream.length - niche.length))
     const chosen = must.concat(mainstream, niche, extras)
-    for (const region of (this.data.requirement.region_preferences || [])) {
-      if (!['贵阳', '凯里'].includes(region) || chosen.some(item => item.region === region)) continue
-      const replacement = ranked.find(item => item.region === region)
-      const index = chosen.findIndex(item => item.choice !== 'must' && chosen.filter(x => x.region === item.region).length > 1)
-      if (replacement && index >= 0) chosen[index] = replacement
+    const regions = this.data.requirement.region_preferences || []
+    const protectedItems = new Set(must)
+    for (let round = 0; round < Math.floor(this.data.capacity / Math.max(1,regions.length)); round++) {
+      for (const region of regions) {
+        const best = ranked.find(item => item.region === region && !protectedItems.has(item) && item.choice !== 'optional')
+        if (!best) continue
+        if (!chosen.includes(best)) {
+          const victim = ranked.slice().reverse().find(item => chosen.includes(item) && !protectedItems.has(item))
+          if (!victim) continue
+          chosen[chosen.indexOf(victim)] = best
+        }
+        protectedItems.add(best)
+      }
     }
     const chosenNames = new Set(chosen.map(item => item.name))
     const candidates = this.data.candidates.map(item => chosenNames.has(item.name) ? item : { ...item, choice: 'exclude' })

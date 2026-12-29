@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import re
 import threading
 import time
@@ -51,10 +52,50 @@ class WorkspaceService:
     HOTEL_SEARCH_TTL = 12 * 3600
     POI_SEARCH_TTL = 3 * 3600
     ROUTE_TTL = 15 * 60
+    BUDGET_HOTELS = ("布丁", "如家", "汉庭", "7天", "速8", "格林豪泰", "海友", "尚客优", "OYO", "锦江之星", "城市便捷", "宾馆", "精品酒店", "旅馆", "客栈", "民宿")
+    LUXURY_HOTELS = ("丽思卡尔顿", "瑞吉", "柏悦", "四季", "文华东方", "华尔道夫", "安缦", "瑰丽", "半岛", "宝格丽", "艾迪逊", "JW万豪", "W酒店")
+    UPSCALE_HOTELS = LUXURY_HOTELS + ("万豪", "希尔顿", "凯悦", "洲际", "喜来登", "香格里拉", "康莱德", "威斯汀", "艾美", "君悦", "英迪格", "日航", "皇冠假日")
+
+    def discover_stays_and_dining(self, city: str, kind: str, tier: str = "mid", keyword: str = "") -> list[dict[str, Any]]:
+        if kind not in {"hotel", "restaurant"} or not city.strip():
+            return []
+        if kind == "hotel":
+            terms = [keyword] if keyword else (["五星级酒店"] if tier in {"upscale", "luxury"} else ["酒店"])
+            place_type = "lodging"
+        else:
+            terms, place_type = [keyword or "本地菜"], "restaurant"
+        seen, candidates = set(), []
+        for term in dict.fromkeys(terms):
+            rows = self._cache.get_or_set(f"discover:{kind}:{city}:{term}", self.POI_SEARCH_TTL,
+                lambda term=term: self.place_search_provider(query=term, location=city, place_type=place_type, limit=20))
+            for row in rows:
+                name = str(row.get("name") or "")
+                place_id = row.get("place_id")
+                point = row.get("location") or {}
+                if not place_id or place_id in seen or point.get("lat") is None or point.get("lng") is None:
+                    continue
+                if kind == "hotel" and not keyword:
+                    if any(bad.casefold() in name.casefold() for bad in self.BUDGET_HOTELS) and tier in {"upscale", "luxury"}:
+                        continue
+                    if tier == "luxury" and not any(brand.casefold() in name.casefold() for brand in self.LUXURY_HOTELS):
+                        continue
+                    if tier == "luxury" and ("JW万豪酒店" not in name and "丽思卡尔顿" not in name and
+                            "四季酒店" not in name and "法云安缦" not in name and city.removesuffix("市") not in name):
+                        continue
+                    if tier == "upscale" and not any(brand.casefold() in name.casefold() for brand in self.UPSCALE_HOTELS):
+                        continue
+                seen.add(place_id)
+                candidates.append({**row, "price_verified": False, "price_note": "实时房价待核实"})
+        return sorted(candidates, key=lambda row: (
+            not any(b in str(row.get("name") or "") for b in ("JW万豪酒店", "丽思卡尔顿", "四季酒店", "法云安缦", "柏悦酒店")),
+            "万枫" in str(row.get("name") or "") or "行政公寓" in str(row.get("name") or ""),
+            -float(row.get("rating") or 0),
+        ))[:12]
 
     def __init__(self) -> None:
         self._states: dict[str, WorkspaceState] = {}
         self._lock = threading.RLock()
+        self._refreshing: set[str] = set()
         self._cache = TTLCache()
         self.place_details_provider: Callable[[str], dict[str, Any]] = lambda place_id: get_place_details.invoke({"place_id": place_id})
         self.place_search_provider: Callable[..., list[dict[str, Any]]] = lambda **kwargs: search_places.invoke(kwargs)
@@ -70,6 +111,26 @@ class WorkspaceService:
                 state = WorkspaceState(**database.create_workspace(trip_id, version, state.model_dump(mode="json")))
             else:
                 self._states[trip_id] = state
+            return copy.deepcopy(state)
+
+    def apply_chat_plan(self, trip_id: str, days: list[dict[str, Any]]) -> WorkspaceState:
+        with self._lock:
+            try:
+                state = self.get(trip_id)
+            except WorkspaceNotFound:
+                return self.seed(trip_id, days)
+            parsed = [DayPlan(**day) for day in days]
+            for day in parsed:
+                day.day_id = day.day_id or f"day_{day.day_number}"
+            if [d.model_dump() for d in parsed] == [d.model_dump() for d in state.days]:
+                return state
+            version = state.plan_version
+            self._append_history(state, "AI 对话调整行程", [])
+            state.days = parsed
+            state.route_segments_by_day.clear()
+            state.pending_patches.clear()
+            state.plan_version += 1
+            self._save(state, version)
             return copy.deepcopy(state)
 
     def get(self, trip_id: str) -> WorkspaceState:
@@ -106,7 +167,15 @@ class WorkspaceService:
             state = self.get(trip_id)
             changed = False
             for day in state.days:
+                day_changed = False
                 for item in day.items:
+                    if self._unresolved_location(item):
+                        if item.latitude is not None or item.longitude is not None or item.place_id:
+                            item.latitude = item.longitude = None
+                            item.place_id = None
+                            item.place_details_status = "UNKNOWN"
+                            changed = day_changed = True
+                        continue
                     if item.latitude is not None and item.longitude is not None:
                         continue
                     details: dict[str, Any] = {}
@@ -134,8 +203,8 @@ class WorkspaceService:
                     item.name = item.name or details.get("name") or item.location.split(" (")[0]
                     item.rating = item.rating if item.rating is not None else details.get("rating")
                     item.place_details_status = "VERIFIED"
-                    changed = True
-                if changed:
+                    changed = day_changed = True
+                if day_changed:
                     state.route_segments_by_day.pop(day.day_id or f"day_{day.day_number}", None)
             if changed:
                 self._save(state, state.plan_version)
@@ -169,10 +238,31 @@ class WorkspaceService:
     def autocomplete(self, query: str, city: str, latitude: Optional[float] = None, longitude: Optional[float] = None, radius_meters: int = 20000) -> list[dict[str, Any]]:
         if not query.strip() or not city.strip():
             return []
+        try:
+            anchor = (float(latitude), float(longitude)) if latitude is not None and longitude is not None else None
+            if anchor and (not -90 <= anchor[0] <= 90 or not -180 <= anchor[1] <= 180):
+                anchor = None
+        except (TypeError, ValueError):
+            anchor = None
         key = f"poi:{city}:{query}:{latitude}:{longitude}:{radius_meters}"
         rows = self._cache.get_or_set(key, self.POI_SEARCH_TTL, lambda: self.place_search_provider(query=query, location=city, limit=10))
         # Server-side city/region guard: global name-only results are excluded.
-        return [row for row in rows if row.get("success", True) and row.get("place_id") and city.casefold() in (row.get("address") or city).casefold()]
+        candidates = [copy.deepcopy(row) for row in rows if row.get("success", True) and row.get("place_id") and city.casefold() in (row.get("address") or city).casefold()]
+        if anchor:
+            for row in candidates:
+                point = row.get("location") or {}
+                try:
+                    lat, lng = float(point["lat"]), float(point["lng"])
+                    if not -90 <= lat <= 90 or not -180 <= lng <= 180:
+                        raise ValueError("out-of-range POI location")
+                    lat1, lat2 = math.radians(anchor[0]), math.radians(lat)
+                    dlat, dlng = lat2 - lat1, math.radians(lng - anchor[1])
+                    a = math.sin(dlat / 2) ** 2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlng / 2) ** 2
+                    row["distance_meters"] = int(round(6371000 * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))))
+                except (KeyError, TypeError, ValueError):
+                    row["distance_meters"] = None
+            candidates.sort(key=lambda row: (row["distance_meters"] is None, row["distance_meters"] or 0))
+        return candidates
 
     def place_details(self, place_id: str) -> dict[str, Any]:
         if not place_id:
@@ -450,7 +540,10 @@ class WorkspaceService:
                     if not row.get("place_id") or loc.get("lat") is None:
                         continue
                     rating, count = row.get("rating"), row.get("user_rating_count")
-                    stable_rating = (float(rating or 0) * min(1.0, (int(count or 0) / 200) ** .5))
+                    rating_value = float(rating or 0)
+                    if rating_value < 4.2 or not row.get("place_id"):
+                        continue
+                    stable_rating = rating_value if not count else rating_value * min(1.0, (int(count) / 200) ** .5)
                     candidates.append(HotelCandidate(
                         place_id=row["place_id"], name=row.get("name", ""), address=row.get("address") or "",
                         latitude=loc["lat"], longitude=loc["lng"], city=city, rating=rating,
@@ -465,6 +558,66 @@ class WorkspaceService:
             self._save(state, state.plan_version)
             return copy.deepcopy(state.hotel_candidates_by_city)
 
+    def apply_place_alternatives(self, trip_id: str, city: str, version: int, choices: dict) -> WorkspaceState:
+        # Fetch outside the workspace lock so other buttons/read requests remain responsive.
+        if any(len(ids) > 5 for ids in choices.values()):
+            raise PlaceRejected("每类最多保留5个备选")
+        details = {}
+        for place_id in dict.fromkeys(pid for ids in choices.values() for pid in ids):
+            row = self.place_details(place_id)
+            if row.get("latitude") is None or row.get("longitude") is None:
+                raise PlaceRejected("备选地点缺少可核实坐标")
+            if city.removesuffix("市") not in str(row.get("address") or ""):
+                raise PlaceRejected("备选地点不在当前城市")
+            details[place_id] = row
+        def distance(row, points):
+            return sum(math.hypot((point.latitude-row["latitude"])*111, (point.longitude-row["longitude"])*96)
+                       for point in points if point.latitude is not None and point.longitude is not None)
+        with self._lock:
+            state = self._require_version(trip_id, version)
+            self._append_history(state, "按沿途位置选择酒店和餐厅备选", [])
+            state.place_alternatives = choices
+            days = [day for day in state.days if day.city == city]
+            hotels = [pid for pid in choices["hotels"] if "lodging" in (details[pid].get("types") or [])]
+            if hotels:
+                anchors = [item for day in days for item in day.items if item.activity == "attraction"]
+                pid = min(hotels, key=lambda pid: distance(details[pid], anchors))
+                row = details[pid]
+                hotel = HotelCandidate(place_id=pid, city=city, name=row["name"], address=row.get("address") or "",
+                    latitude=row["latitude"], longitude=row["longitude"], rating=row.get("rating"))
+                state.selected_hotels_by_city[city] = hotel
+                self._lock_hotel_nodes(state, city, hotel)
+                for day in days:
+                    for item in day.items:
+                        if item.place_id == pid:
+                            item.user_locked = False
+                state.hotel_selection_status = "CONFIRMED"
+            for day in days:
+                for index, item in enumerate(day.items):
+                    ids = choices.get(item.activity, [])
+                    if not ids or item.user_locked:
+                        continue
+                    neighbours = [other for other in day.items[max(0,index-1):index+2] if other is not item]
+                    eligible = [pid for pid in ids if "restaurant" in (details[pid].get("types") or [])
+                                and any(p.latitude is not None for p in neighbours)
+                                and distance(details[pid], neighbours) <= 5]
+                    if not eligible:
+                        continue
+                    pid = min(eligible, key=lambda pid: distance(details[pid], neighbours))
+                    row = details[pid]
+                    item.place_id = pid
+                    item.name = item.location = row["name"]
+                    item.latitude, item.longitude = row["latitude"], row["longitude"]
+                    item.source = "user_alternative"
+                    item.user_locked = False
+                    item.reason = "从用户备选按相邻景点位置择近安排；实际交通待核实"
+                    item.place_details_status = "VERIFIED"
+            state.route_segments_by_day.clear()
+            state.pending_patches.clear()
+            state.plan_version += 1
+            self._save(state, version)
+            return copy.deepcopy(state)
+
     def select_hotel(self, trip_id: str, city: str, place_id: str, version: int, request_id: str) -> WorkspaceState:
         with self._lock:
             current = self.get(trip_id)
@@ -473,12 +626,76 @@ class WorkspaceService:
             state = self._require_version(trip_id, version)
             candidate = next((h for h in state.hotel_candidates_by_city.get(city, []) if h.place_id == place_id), None)
             if not candidate:
-                raise PlaceRejected("HOTEL_CANDIDATE_NOT_FOUND")
+                details = self.place_details(place_id)
+                if "lodging" not in (details.get("types") or []):
+                    raise PlaceRejected("所选地点不是已核实的酒店")
+                actual_city = str(details.get("city") or "").removesuffix("市")
+                if actual_city and actual_city != city.removesuffix("市"):
+                    raise PlaceRejected("所选酒店不在行程城市")
+                if city.removesuffix("市") not in str(details.get("address") or ""):
+                    raise PlaceRejected("所选酒店地址不在行程城市")
+                if details.get("latitude") is None or details.get("longitude") is None:
+                    raise PlaceRejected("所选酒店没有可核实位置")
+                candidate = HotelCandidate(place_id=place_id, name=details["name"], address=details.get("address") or "",
+                    latitude=details["latitude"], longitude=details["longitude"], city=city, rating=details.get("rating"),
+                    estimated_price=None, price_source=None, room_rules_verified=False)
             state.selected_hotels_by_city[city] = candidate
             self._lock_hotel_nodes(state, city, candidate)
+            state.route_segments_by_day.clear()
+            for day in state.days:
+                if day.city == city:
+                    state.route_segments_by_day[day.day_id or f"day_{day.day_number}"] = self._reschedule_day(day)
             cities = {day.city for day in state.days if day.city}
             state.hotel_selection_status = "CONFIRMED" if cities <= set(state.selected_hotels_by_city) else "WAITING_USER_SELECTION"
             state.plan_version += 1; state.applied_request_ids.append(request_id)
+            self._save(state, version)
+            return copy.deepcopy(state)
+
+    def select_restaurant(self, trip_id: str, city: str, place_id: str, meal: str, version: int, request_id: str) -> WorkspaceState:
+        with self._lock:
+            current = self.get(trip_id)
+            if request_id in current.applied_request_ids:
+                return current
+            state = self._require_version(trip_id, version)
+            details = self.place_details(place_id)
+            if "restaurant" not in (details.get("types") or []) or details.get("latitude") is None or details.get("longitude") is None:
+                raise PlaceRejected("所选地点不是有准确位置的餐厅")
+            actual_city = str(details.get("city") or "").removesuffix("市")
+            if actual_city and actual_city != city.removesuffix("市"):
+                raise PlaceRejected("所选餐厅不在行程城市")
+            if city.removesuffix("市") not in str(details.get("address") or ""):
+                raise PlaceRejected("所选餐厅地址不在行程城市")
+            choices = []
+            for day in state.days:
+                if day.city != city:
+                    continue
+                for index, item in enumerate(day.items):
+                    if item.activity != meal or (item.user_locked and item.source != "user_added"):
+                        continue
+                    neighbours = [day.items[j] for j in (index-1, index+1) if 0 <= j < len(day.items)]
+                    distances = [math.hypot((other.latitude-details["latitude"])*111_000,
+                                             (other.longitude-details["longitude"])*96_000)
+                                 for other in neighbours if other.latitude is not None and other.longitude is not None]
+                    if distances:
+                        choices.append((max(distances), day, item))
+            if not choices:
+                raise PlaceRejected("没有可安排的餐位或邻近地点尚未定位")
+            distance, day, item = min(choices, key=lambda row: (row[2].source != "user_added", row[0]))
+            if distance > 5000:
+                raise PlaceRejected("餐厅离当天相邻地点超过5公里，请选择沿途餐厅")
+            state.history.append({"plan_version": state.plan_version, "days": [d.model_dump() for d in state.days],
+                                  "summary": f"用户选择{details['name']}", "changed_items": [{"action": "REPLACE", "item_id": item.item_id, "name": details["name"]}]})
+            item.name = item.location = details["name"]
+            item.place_id = place_id
+            item.latitude, item.longitude = details["latitude"], details["longitude"]
+            item.rating = details.get("rating")
+            item.place_details_status = "VERIFIED"
+            item.user_locked = True
+            item.source = "user_added"
+            item.reason = "用户确认的沿途餐厅；价格和营业时间以商家实时信息为准"
+            state.route_segments_by_day[day.day_id or f"day_{day.day_number}"] = self._reschedule_day(day)
+            state.plan_version += 1
+            state.applied_request_ids.append(request_id)
             self._save(state, version)
             return copy.deepcopy(state)
 
@@ -495,39 +712,117 @@ class WorkspaceService:
         return state
 
     def routes(self, trip_id: str, day_id: str) -> list[RouteSegment]:
+        state = self.get(trip_id)
+        day = self._find_day(state, day_id)
+        existing = state.route_segments_by_day.get(day_id)
+        invalid = existing is not None and (len(existing) != max(0, len(day.items)-1) or any(
+            route.status == "REAL_ROUTE" and (self._unresolved_location(left) or self._unresolved_location(right)
+                or not self._route_geometry_valid(route.polyline, left, right))
+            for route, (left, right) in zip(existing, zip(day.items, day.items[1:]))))
+        if existing is not None and not invalid:
+            return existing
+        routes = self._routes_for_day(day)
         with self._lock:
-            state = self.get(trip_id)
-            if day_id not in state.route_segments_by_day:
-                state.route_segments_by_day[day_id] = self._routes_for_day(self._find_day(state, day_id))
-                self._save(state, state.plan_version)
-            return copy.deepcopy(state.route_segments_by_day[day_id])
+            current = self.get(trip_id)
+            if current.plan_version == state.plan_version:
+                current.route_segments_by_day[day_id] = routes
+                self._save(current, current.plan_version)
+        return routes
+
+    def refresh_routes(self, trip_id: str) -> None:
+        try:
+            for day in self.get(trip_id).days:
+                self.routes(trip_id, day.day_id or f"day_{day.day_number}")
+        finally:
+            self._refreshing.discard(trip_id)
 
     def _routes_for_day(self, day: DayPlan) -> list[RouteSegment]:
         return [self._route_items(left, right) for left, right in zip(day.items, day.items[1:])]
 
     def _route_items(self, left: ItineraryItem, right: ItineraryItem) -> RouteSegment:
         mode = self._mode(right.transport)
-        # AMap transit needs city metadata, which the route tool derives from
-        # named places. Other modes can use exact GCJ-02 coordinates directly.
-        use_coordinates = mode != "TRANSIT"
-        origin = f"{left.longitude},{left.latitude}" if use_coordinates and left.latitude is not None and left.longitude is not None else left.location
-        destination = f"{right.longitude},{right.latitude}" if use_coordinates and right.latitude is not None and right.longitude is not None else right.location
-        key = f"route:{left.place_id or origin}:{right.place_id or destination}:{mode}"
-        data = self._cache.get_or_set(key, self.ROUTE_TTL, lambda: self.route_provider(origin=origin, destination=destination, mode=mode))
+        if self._unresolved_location(left) or self._unresolved_location(right):
+            return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
+                travel_mode=mode, duration_minutes=0, status="FALLBACK", warning="住宿或餐食地点待确认，无法核实该段路线")
+        if all(item.latitude is not None and item.longitude is not None for item in (left, right)):
+            gap = math.hypot((left.latitude-right.latitude)*111_000, (left.longitude-right.longitude)*96_000)
+            if gap < 30 and (left.location == right.location or (left.activity == "hotel" and right.activity == "breakfast")):
+                return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
+                    travel_mode="WALK", duration_minutes=0, status="FALLBACK", warning="同一地点，无需交通；如为早餐请确认酒店周边餐厅")
+        origin = f"{left.longitude},{left.latitude}" if left.latitude is not None and left.longitude is not None else left.location
+        destination = f"{right.longitude},{right.latitude}" if right.latitude is not None and right.longitude is not None else right.location
+        city = left.city if left.city == right.city else None
+        key = f"route:v2:{origin}:{destination}:{mode}:{city}"
+        kwargs = {"origin": origin, "destination": destination, "mode": mode}
+        if mode == "TRANSIT" and city:
+            kwargs["city"] = city
+        data = self._cache.get_or_set(key, self.ROUTE_TTL, lambda: self.route_provider(**kwargs))
         if not data or data.get("success") is False:
-            match = re.search(r"(?:约|大约)?\s*(\d+)\s*分钟", right.transport or "")
-            fallback_minutes = float(
-                right.transport_duration_minutes
-                or (int(match.group(1)) if match else 0)
-                or {"WALK": 15, "DRIVE": 25, "BICYCLE": 20, "TRANSIT": 30}.get(mode, 30)
-            )
+            if all(item.latitude is not None and item.longitude is not None for item in (left, right)):
+                gap = math.hypot((left.latitude-right.latitude)*111_000, (left.longitude-right.longitude)*96_000)
+                alternatives = ["WALK", "DRIVE"] if gap <= 2500 else ["DRIVE", "WALK"]
+                for alternative in alternatives:
+                    if alternative == mode or (alternative == "WALK" and gap > 3500):
+                        continue
+                    other = self._cache.get_or_set(f"route:v2:{origin}:{destination}:{alternative}:{city}", self.ROUTE_TTL,
+                        lambda alternative=alternative: self.route_provider(origin=origin, destination=destination, mode=alternative))
+                    if other and other.get("success") and self._route_geometry_valid(other.get("polyline") or [], left, right):
+                        return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
+                            travel_mode=alternative, duration_minutes=float(other.get("duration_minutes") or 0),
+                            distance_meters=round(float(other["distance_km"])*1000) if other.get("distance_km") is not None else None,
+                            polyline=other["polyline"], encoded_polyline=other.get("encoded_polyline"), status="REAL_ROUTE",
+                            warning=f"原定{mode}未查到路线；可改用{'步行' if alternative == 'WALK' else '驾车'}，耗时已核实")
+            fallback_minutes = 60.0
             return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
                 travel_mode=mode, duration_minutes=fallback_minutes, status="FALLBACK",
-                warning="路线数据暂不可用；虚线仅作视觉提示，不代表真实路线")
+                warning="路线数据暂不可用；路线/耗时待核实，地图不绘制假路线")
+        points = data.get("polyline") or []
+        if len(points) < 2:
+            return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
+                travel_mode=mode, duration_minutes=float(data.get("duration_minutes") or 0), status="FALLBACK",
+                warning="路线规划未返回可绘制的真实路线；地图不绘制直线代替")
+        if not self._route_geometry_valid(points, left, right):
+            return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
+                travel_mode=mode, duration_minutes=0, status="FALLBACK",
+                warning="路线端点与行程地点不一致；地图不绘制错误路线")
+        alternative_mode = None
+        alternative_minutes = None
+        duration = float(data.get("duration_minutes") or 0)
+        if mode == "TRANSIT" and duration >= 45 and city:
+            drive = self._cache.get_or_set(f"route:v2:{origin}:{destination}:DRIVE:{city}", self.ROUTE_TTL,
+                lambda: self.route_provider(origin=origin, destination=destination, mode="DRIVE"))
+            if drive and drive.get("success") and self._route_geometry_valid(drive.get("polyline") or [], left, right):
+                drive_minutes = float(drive.get("duration_minutes") or 0)
+                if 0 < drive_minutes <= duration - 20:
+                    alternative_mode, alternative_minutes = "DRIVE", drive_minutes
         return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
             travel_mode=mode, duration_minutes=float(data.get("duration_minutes") or 0),
             distance_meters=round(float(data["distance_km"])*1000) if data.get("distance_km") is not None else None,
-            encoded_polyline=data.get("encoded_polyline"), polyline=data.get("polyline") or [], status="REAL_ROUTE")
+            encoded_polyline=data.get("encoded_polyline"), polyline=points, status="REAL_ROUTE",
+            alternative_mode=alternative_mode, alternative_duration_minutes=alternative_minutes,
+            warning=f"打车约 {alternative_minutes:.0f} 分钟，比公交快 {duration-alternative_minutes:.0f} 分钟" if alternative_mode else None)
+
+    @staticmethod
+    def _unresolved_location(item: ItineraryItem) -> bool:
+        return any(bool(re.search(r"待定|酒店/附近早餐店|^酒店$|^住宿点", value or ""))
+                   for value in (item.name, item.location))
+
+    @staticmethod
+    def _route_geometry_valid(points: list, left: ItineraryItem, right: ItineraryItem) -> bool:
+        if len(points) < 2:
+            return False
+        if any(item.latitude is None or item.longitude is None for item in (left, right)):
+            return True
+        def distance(a_lat, a_lng, b_lat, b_lng):
+            return math.hypot((a_lat - b_lat) * 111_000, (a_lng - b_lng) * 96_000)
+        first, last = points[0], points[-1]
+        lat1, lng1 = (first.get("lat"), first.get("lng")) if isinstance(first, dict) else (first.lat, first.lng)
+        lat2, lng2 = (last.get("lat"), last.get("lng")) if isinstance(last, dict) else (last.lat, last.lng)
+        return (distance(lat1, lng1, left.latitude, left.longitude) < 2000
+                and distance(lat2, lng2, right.latitude, right.longitude) < 2000
+                and all(distance((p.get("lat") if isinstance(p, dict) else p.lat),
+                                 (p.get("lng") if isinstance(p, dict) else p.lng), left.latitude, left.longitude) < 100_000
+                        for p in points))
 
     def _route(self, previous: Optional[ItineraryItem], details: dict, place_id: str) -> Optional[RouteSegment]:
         if previous is None: return None
@@ -563,7 +858,8 @@ class WorkspaceService:
             cursor = (self._hhmm(previous.time) or cursor) + previous.duration_minutes + round(route.duration_minutes)
             item.time = self._format_minutes(cursor)
             item.transport_duration_minutes = round(route.duration_minutes)
-            item.transport = f"{mode_labels.get(route.travel_mode, route.travel_mode)} 约{round(route.duration_minutes)}分钟"
+            item.transport = (f"{mode_labels.get(route.travel_mode, route.travel_mode)} 约{round(route.duration_minutes)}分钟"
+                              if route.status == "REAL_ROUTE" else f"{mode_labels.get(route.travel_mode, route.travel_mode)}路线待核实")
         return routes
 
     @staticmethod
@@ -574,8 +870,26 @@ class WorkspaceService:
                 location=hotel.name, duration_minutes=1, estimated_cost=0, reason="用户确认酒店", city=city,
                 place_id=hotel.place_id, latitude=hotel.latitude, longitude=hotel.longitude, user_locked=True,
                 source="hotel_selection", place_details_status="VERIFIED")
-            day.items = [item for item in day.items if item.source != "hotel_selection"]
-            day.items.insert(0, hotel_item("08:00")); day.items.append(hotel_item("22:00"))
+            day.items = [item for item in day.items if item.source != "hotel_selection" and not
+                         (item.activity == "return_to_hotel" and WorkspaceService._unresolved_location(item))]
+            for item in day.items:
+                if item.activity == "breakfast" and WorkspaceService._unresolved_location(item):
+                    item.location = hotel.name
+                    item.name = "酒店周边早餐（餐厅待选）"
+                    item.place_id = hotel.place_id
+                    item.latitude, item.longitude = hotel.latitude, hotel.longitude
+                    item.place_details_status = "ANCHOR_ONLY"
+                    item.reason = "以已选酒店为早餐出发点；具体早餐店须在酒店附近确认"
+            start = max(0, (WorkspaceService._hhmm(day.items[0].time) or 8 * 60) - 5) if day.items else 8 * 60
+            end = max(22 * 60, (WorkspaceService._hhmm(day.items[-1].time) or 21 * 60) + day.items[-1].duration_minutes + 30) if day.items else 22 * 60
+            if day.departure_cutoff:
+                day.items = [i for i in day.items if i.activity != "return_to_hotel"]
+                if day.items and start + 1 <= WorkspaceService._hhmm(day.departure_cutoff):
+                    day.items.insert(0, hotel_item(WorkspaceService._format_minutes(start)))
+                day.accommodation = None
+                continue
+            day.items.insert(0, hotel_item(WorkspaceService._format_minutes(start)))
+            day.items.append(hotel_item(WorkspaceService._format_minutes(min(end, 23 * 60 + 59))))
             day.accommodation = hotel.name
 
     def _require_version(self, trip_id: str, version: int) -> WorkspaceState:

@@ -325,9 +325,15 @@ class PlannerAgent:
                 }
                 distance_km = _coordinate_distance_km(current_experience, e) if current_experience else 0
                 if not route["available"] and distance_km > 15 and not _matches_required(e, requirement.requested_places or []):
+                    deferred.append((pool, e))
                     _logger.warning("skip distant attraction without a verified route (%s -> %s, %.1fkm)", current_location, e["name"], distance_km)
                     continue
                 travel = route["duration_minutes"] if route["available"] else route["schedule_buffer_minutes"]
+                if e.get("name") == "西江千户苗寨":
+                    if leaving and not _matches_required(e, requirement.requested_places or []):
+                        deferred.append((pool, e))
+                        continue
+                    travel = max(90, travel)
                 if _is_evening_experience(e):
                     evening_start = max(t, 17 * 60 - travel)
                 if evening_start + e.get("duration_minutes", 90) + travel > deadline:
@@ -343,7 +349,7 @@ class PlannerAgent:
                 origin.append(skipped)
 
             route_duration = route["duration_minutes"] if route["available"] else None
-            schedule_buffer = route_duration or route["schedule_buffer_minutes"]
+            schedule_buffer = travel
             route_warning = None if route["available"] else "高德未返回可信路线；请核实交通，不按固定30分钟估算。"
             items.append(
                 ItineraryItem(
@@ -361,7 +367,8 @@ class PlannerAgent:
             return t + e.get("duration_minutes", 90) + schedule_buffer, e["location"]
 
         for _ in range(morning_n):
-            t, current_location = _add_experience(t, current_location, allow_evening=False, deadline=12 * 60 + 30)
+            long_visit = any(pool and pool[0].get("name") == "西江千户苗寨" for pool in (required_pool, non_food_pool, non_food_fallback))
+            t, current_location = _add_experience(t, current_location, allow_evening=False, deadline=latest_return if leaving or long_visit else 12 * 60 + 30)
 
         if t <= 780 and max(t, 660) + 75 <= latest_return:
             lunch_t = max(min(t, 13 * 60), 11 * 60)
@@ -431,7 +438,9 @@ class PlannerAgent:
                 item.city = city_scope(region) or requirement.destination
 
         from travel_agent.place_policy import city_scope
-        return DayPlan(day_number=day_number, items=items, city=city_scope(region) or requirement.destination, accommodation="hotel")
+        return DayPlan(day_number=day_number, items=items, city=city_scope(region) or requirement.destination,
+                       departure_cutoff=_minutes_to_hhmm(max(0, latest_return)) if leaving else None,
+                       accommodation=None if leaving else "hotel")
 
     # -- Stage-3: rebuild only specific days, copying the rest verbatim -----
     def _rebuild_days(
@@ -629,8 +638,20 @@ class PlannerAgent:
         for allocation in region_allocations:
             region = allocation["region"]
             region_non_food = non_food_pools.get(region, [])
+            from travel_agent.place_policy import landmark_rank
+            region_non_food.sort(key=lambda row: landmark_rank(row.get("name")))
+            reserve = None
+            if requirement.departure_time and requirement.duration_days in allocation["days"] and len(allocation["days"]) > 1:
+                # Preserve a short daytime visit for the departure morning.
+                options = [e for e in region_non_food if not _is_evening_experience(e)
+                           and e.get("duration_minutes", 90) <= 120 and e.get("name") != "西江千户苗寨"]
+                if len(region_non_food) > 1 and options:
+                    reserve = next((e for e in options if e.get("name") == "下司古镇"), options[-1])
+                    region_non_food.remove(reserve)
             region_food = food_pools.get(region, [])
             for day_num in allocation["days"]:
+                if reserve and day_num == requirement.duration_days:
+                    region_non_food.insert(0, reserve)
                 remaining = sum(day_num <= n for a in region_allocations if a["region"] == region for n in a["days"])
                 days_left = (requirement.duration_days or 1) - day_num + 1
                 if days_left > 1:

@@ -437,6 +437,8 @@ class ResearchOrchestratorAgent:
     ) -> List[TravelExperience]:
         from travel_agent.place_policy import city_scope, permitted
         scope = city_scope(region)
+        if scope == "凯里市" and query == "西江千户苗寨":
+            scope = "雷山县"
         if scope:
             query = query.replace(f"{req.destination} {region}", scope)
         exclude_set = set(exclude or [])
@@ -1145,6 +1147,14 @@ class ResearchOrchestratorAgent:
                 deduped_plan.append(entry)
             plan = deduped_plan[:10]
 
+            from travel_agent.place_policy import LANDMARKS, city_scope
+            for anchor in LANDMARKS.get(city_scope(region), []):
+                if any(e.name == anchor for e in experiences) or any(x and x in anchor for x in base_exclude):
+                    continue
+                matches = self._experience_worker(req, "landmark", anchor, None, region=region, limit=3)
+                exact = next((e for e in matches if e.name == anchor and e.place_id), None)
+                if exact:
+                    experiences.append(exact)
             experiences.extend(
                 self._run_plan(
                     req, plan, exclude=base_exclude + [e.name for e in experiences], region=region,
@@ -1160,7 +1170,18 @@ class ResearchOrchestratorAgent:
                 local = [e for e in experiences if e.region == region and e.type != "food"]
                 if local and not any(e.region == region and e.type != "food" for e in curated):
                     curated.insert(0, local[0])
-        return curated
+        from travel_agent.place_policy import landmark_rank
+        for e in experiences:
+            if landmark_rank(e.name) == 10 or not city_scope(e.region):
+                continue
+            if e.name == "西江千户苗寨":
+                e.duration_minutes = 240
+                e.short_description = "凯里周边 · 雷山县，需跨县往返，建议预留大半天。"
+            elif e.name == "下司古镇":
+                e.duration_minutes = 120
+            if not any(x.name == e.name for x in curated):
+                curated.append(e)
+        return sorted(curated, key=lambda e: landmark_rank(e.name))
 
     def run_full(
         self,

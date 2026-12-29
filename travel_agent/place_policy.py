@@ -3,6 +3,7 @@ import re
 
 
 def city_pair(text):
+    text = re.sub(r"(贵阳|凯里)市区", r"\1", text or "")
     match = re.search(r"(贵阳|凯里)市?[\s、，,和及到与/]*(贵阳|凯里)市?(?!路|街|巷|大道)", text or "")
     if match and match[1] != match[2] and not re.search(r"不去|不要|排除|改成|换成", text):
         return list(match.groups())
@@ -10,7 +11,17 @@ def city_pair(text):
 
 
 def city_scope(region):
-    return {"贵阳": "贵阳市", "凯里": "凯里市"}.get((region or "").removesuffix("市"))
+    return {"贵阳": "贵阳市", "凯里": "凯里市"}.get((region or "").removesuffix("市区").removesuffix("市"))
+
+
+LANDMARKS = {
+    "贵阳市": ["黔灵山公园", "甲秀楼", "青云市集"],
+    "凯里市": ["西江千户苗寨", "下司古镇", "凯里市苗侗风情园"],
+}
+
+
+def landmark_rank(name):
+    return next((names.index(name) for names in LANDMARKS.values() if name in names), 10)
 
 
 def permitted(req, item):
