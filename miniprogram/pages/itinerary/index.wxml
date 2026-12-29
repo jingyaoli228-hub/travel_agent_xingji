@@ -82,6 +82,14 @@
       bind:expand="onExpandNode" bind:close="onCloseNode" bind:action="onNodeAction">
       <view slot="play" wx:if="{{focusItem.play}}" class="play-extra">
         <scroll-view wx:if="{{focusItem.play.photos.length}}" class="play-extra__photos" scroll-x><image wx:for="{{focusItem.play.photos}}" wx:key="*this" class="play-extra__photo" src="{{item}}" mode="aspectFill" lazy-load></image></scroll-view>
+        <view wx:if="{{focusItem.play.notes.length}}" class="play-extra__guide">
+          <view class="play-extra__guide-title">游客经验 · 小红书</view>
+          <view wx:for="{{focusItem.play.notes}}" wx:key="url">
+            <view style="font-size:28rpx;line-height:1.6">{{item.text}}</view>
+            <view class="play-extra__source" style="padding:12rpx 0" data-url="{{item.url}}" catchtap="copyNote">{{item.date}} 收录 · 复制原文链接 ↗</view>
+          </view>
+          <view class="play-extra__source">个人经历，仅供参考。开放及通行以景区公告为准。</view>
+        </view>
         <view wx:if="{{focusItem.play.guideLoading}}" class="play-extra__source">正在加载地点照片与攻略资料…</view>
         <view wx:if="{{focusItem.play.guide.length}}" class="play-extra__guide"><view class="play-extra__guide-title">地点攻略 · {{focusItem.play.sourceStatus}}</view><view wx:for="{{focusItem.play.guide}}" wx:key="label" class="play-extra__guide-row"><text>{{item.label}}</text><text>{{item.value}}</text></view></view>
         <view wx:if="{{focusItem.play.guideMessage}}" class="play-extra__source">{{focusItem.play.guideMessage}}</view>

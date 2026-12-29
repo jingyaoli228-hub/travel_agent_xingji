@@ -12,6 +12,7 @@ function mount(responses, xhs = {}) {
   const calls = []
   const storage = {}
   const api = {
+    getPlaceGuide: async () => xhs.guide || {},
     postChat: async (id, message) => { calls.push({ method: 'chat', message }); return responses.shift() },
     prefetchResearch: async () => { calls.push({ method: 'prefetch' }); return {} },
     getXhsGuides: async () => ({ mode: 'public_index', notes: [{ title: '杭州徒步路线', url: 'https://www.xiaohongshu.com/discovery/item/642be8f5000000000800c128', snippet: '杭州路线' }] }),
@@ -118,6 +119,19 @@ test('museum off is independent of heritage and removes museums from automatic c
   assert.match(calls[0].message,/兴趣：人文；.*不想去：博物馆/)
   assert.equal(page.data.candidates.length,1)
   assert.equal(page.data.candidates[0].name,'下司古镇')
+})
+
+test('opening a card again reads newly published notes', async () => {
+  const guide = {visitor_notes:[]}
+  const {page} = mount([], {guide})
+  page.setData({candidates:[{name:'黄山风景区',place_id:'hs'}]})
+  const event = {currentTarget:{dataset:{index:0}}}
+  await page.openCandidatePlay(event)
+  assert.equal(page.data.candidatePlay.notes.length,0)
+  guide.visitor_notes = [{text:'从玉屏索道上山'}]
+  await page.openCandidatePlay(event)
+  assert.equal(page.data.candidatePlay.notes[0].text,'从玉屏索道上山')
+  assert.ok(template.includes('candidatePlay.notes'))
 })
 
 test('planning play card keeps the description and adds time and child suggestions', async () => {

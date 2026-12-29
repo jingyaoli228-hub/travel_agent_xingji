@@ -42,6 +42,10 @@ function isPendingMeal(item) {
 }
 
 Page({
+  copyNote(event) {
+    const url = event.currentTarget.dataset.url
+    if (/^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
+  },
   data: {
     tripId: '', navH: 64, loading: true, hasTrip: false, sending: false, offlineNoCache: false,
     title: '行迹', subtitle: '', planVersion: 0, level: 'peek',
@@ -299,7 +303,7 @@ Page({
           { label: '入口 / 停车 / 子景点 / 出口 / 历史', value: '当前地点数据源未提供可核验资料，暂不编造；请查看景区官方攻略。' }
         ]
         this.setData({ 'focusItem.play': Object.assign({}, this.data.focusItem.play, {
-          photos, guide, guideLoading: false,
+          photos, guide, notes: result.visitor_notes || [], guideLoading: false,
           guideMessage: photos.length ? '' : '地图数据源暂无照片；攻略字段仅展示已核实信息。',
           sourceStatus: result.source || '地点数据源'
         }) })

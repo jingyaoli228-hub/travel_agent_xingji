@@ -212,13 +212,17 @@ Page({
       const guide = await api.getPlaceGuide(item.place_id)
       const details = guide.details || {}
       const current = this.data.candidatePlay
-      if (!current || current.index !== index) return
+      if (!current || current.index !== index || current.place_id !== item.place_id) return
       const photos = [...new Set((details.photos || []).filter(url => typeof url === 'string' && /^https:\/\//.test(url)))]
-      this.setData({ candidatePlay: { ...current, guide, photos, loading: false } })
+      this.setData({ candidatePlay: { ...current, notes: guide.visitor_notes || [], guide, photos, loading: false } })
     } catch (_) {
       const current = this.data.candidatePlay
       if (current && current.index === index) this.setData({ candidatePlay: { ...current, loading: false, guideMessage: '暂无可核实的地点攻略，以下玩法资料如标为示例请以现场信息为准。' } })
     }
+  },
+  copyNote(event) {
+    const url = event.currentTarget.dataset.url
+    if (/^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
   },
   closeCandidatePlay() { this.setData({ candidatePlay: null }) },
   togglePlayExpanded() {

@@ -8,13 +8,13 @@ import re
 from typing import Any, Optional
 from uuid import uuid4
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, BackgroundTasks
 from pydantic import BaseModel
 
 from travel_agent.graph.workflow import get_compiled_graph
 from travel_agent.schemas.workspace import (
     ApplyPatchRequest, DeleteItemRequest, HotelSelectionRequest, InsertPoiRequest,
-    ItemLockRequest, ReorderDayRequest, UseRecommendedHotelsRequest,
+    ItemLockRequest, ReorderDayRequest, RestaurantSelectionRequest, UseRecommendedHotelsRequest,
 )
 from travel_agent.workspace.service import PlanVersionConflict, PlaceRejected, WorkspaceNotFound, workspace_service
 
@@ -41,6 +41,27 @@ class XhsStoreRequest(BaseModel):
     import_id: str
     content: str
     places: list[dict[str, Any]]
+
+
+@router.get("/places/{place_id}/guide")
+def place_guide(place_id: str) -> dict[str, Any]:
+    """Return sourced POI fields/photos; unavailable guide facts stay unknown."""
+    if not place_id or len(place_id) > 256:
+        raise HTTPException(422, detail="INVALID_PLACE_ID")
+    details = workspace_service._cache.get_or_set(
+        f"guide:{place_id}", workspace_service.PLACE_DETAILS_TTL,
+        lambda: workspace_service.place_details_provider(place_id),
+    )
+    if not details or details.get("success") is False:
+        raise HTTPException(503, detail="PLACE_GUIDE_UNAVAILABLE")
+    try:
+        from travel_agent.api.visitor_notes import visitor_notes
+        notes = visitor_notes(details)
+    except Exception:
+        import logging
+        logging.getLogger(__name__).exception("Visitor guide lookup failed")
+        notes = []
+    return {"details": details, "source": details.get("source") or "amap_places", "visitor_notes": notes}
 
 
 def _ensure_workspace(trip_id: str):
@@ -341,14 +362,16 @@ def get_days(trip_id: str) -> dict[str, Any]:
 
 
 @router.get("/trips/{trip_id}/overview")
-def get_trip_overview(trip_id: str) -> dict[str, Any]:
+def get_trip_overview(trip_id: str, background_tasks: BackgroundTasks) -> dict[str, Any]:
     """One request for the P0 itinerary home, including map and history data."""
     _ensure_workspace(trip_id)
-    state = workspace_service.ensure_geodata(trip_id)
-    route_segments_by_day: dict[str, list[dict[str, Any]]] = {}
-    for day in state.days:
-        day_id = day.day_id or f"day_{day.day_number}"
-        route_segments_by_day[day_id] = [segment.model_dump() for segment in workspace_service.routes(trip_id, day_id)]
+    state = workspace_service.get(trip_id)
+    route_segments_by_day = {key: [segment.model_dump() for segment in rows]
+                             for key, rows in state.route_segments_by_day.items()}
+    routes_pending = any((day.day_id or f"day_{day.day_number}") not in route_segments_by_day for day in state.days)
+    if routes_pending and trip_id not in workspace_service._refreshing:
+        workspace_service._refreshing.add(trip_id)
+        background_tasks.add_task(workspace_service.refresh_routes, trip_id)
 
     graph = get_compiled_graph()
     snapshot = graph.get_state({"configurable": {"thread_id": trip_id}})
@@ -364,12 +387,12 @@ def get_trip_overview(trip_id: str) -> dict[str, Any]:
     alerts: list[dict[str, Any]] = []
     degraded = sum(
         1 for segments in route_segments_by_day.values()
-        for segment in segments if segment.get("status") != "REAL_ROUTE"
+        for segment in segments if segment.get("status") != "REAL_ROUTE" and "同一地点，无需交通" not in (segment.get("warning") or "")
     )
     if degraded:
         alerts.append({
             "id": "route-degraded", "type": "degraded",
-            "text": f"{degraded} 段路线暂为估算", "actionText": "重试",
+            "text": f"{degraded} 段路线待核实或等待地点选择", "actionText": "查看",
         })
     reviewer_passed = bool(review.get("passed"))
     quality_status = "pass" if reviewer_passed else ("draft" if review else "unknown")
@@ -406,6 +429,7 @@ def get_trip_overview(trip_id: str) -> dict[str, Any]:
         },
         "days": [day.model_dump(mode="json") for day in state.days],
         "route_segments_by_day": route_segments_by_day,
+        "routes_pending": routes_pending,
         "alerts": alerts,
         "conversation_history": values.get("conversation_history") or [],
         "latest_diff": values.get("latest_diff") or {},
@@ -434,6 +458,13 @@ def get_day(trip_id: str, day_id: str) -> dict[str, Any]:
 def autocomplete(q: str, city: str, latitude: Optional[float] = None, longitude: Optional[float] = None,
                  radius_meters: int = Query(20000, ge=100, le=50000)) -> dict[str, Any]:
     return {"results": workspace_service.autocomplete(q, city, latitude, longitude, radius_meters), "location_bias": city}
+
+
+@router.get("/places/stays-dining")
+def stays_dining(city: str, kind: str, tier: str = "mid", keyword: str = "") -> dict[str, Any]:
+    if kind not in {"hotel", "restaurant"} or tier not in {"budget", "mid", "upscale", "luxury"}:
+        raise HTTPException(422, detail="INVALID_DISCOVERY_FILTER")
+    return {"results": workspace_service.discover_stays_and_dining(city, kind, tier, keyword), "city": city}
 
 
 @router.get("/places/{place_id}")
@@ -549,6 +580,19 @@ def select_hotel(trip_id: str, request: HotelSelectionRequest) -> dict[str, Any]
     try:
         state = workspace_service.select_hotel(trip_id, request.city, request.place_id,
                                                request.current_plan_version, request.request_id)
+        _sync_workspace_itinerary(trip_id)
+        return state.model_dump()
+    except Exception as exc:
+        raise _translate_error(exc)
+
+
+@router.post("/trips/{trip_id}/restaurants/select")
+def select_restaurant(trip_id: str, request: RestaurantSelectionRequest) -> dict[str, Any]:
+    _ensure_workspace(trip_id)
+    try:
+        state = workspace_service.select_restaurant(trip_id, request.city, request.place_id, request.meal,
+                                                    request.current_plan_version, request.request_id)
+        _sync_workspace_itinerary(trip_id)
         return state.model_dump()
     except Exception as exc:
         raise _translate_error(exc)
@@ -568,3 +612,23 @@ def use_recommended(trip_id: str, request: UseRecommendedHotelsRequest) -> dict[
 def routes(trip_id: str, day_id: str) -> dict[str, Any]:
     _ensure_workspace(trip_id)
     return {"route_segments": workspace_service.routes(trip_id, day_id), "plan_version": workspace_service.get(trip_id).plan_version}
+
+
+class PlaceAlternativesRequest(BaseModel):
+    city: str
+    plan_version: int
+    hotels: list[str] = []
+    lunch: list[str] = []
+    dinner: list[str] = []
+
+
+@router.post("/trips/{trip_id}/place-alternatives")
+def apply_place_alternatives(trip_id: str, request: PlaceAlternativesRequest):
+    _ensure_workspace(trip_id)
+    try:
+        state = workspace_service.apply_place_alternatives(trip_id, request.city, request.plan_version,
+            {key: getattr(request, key) for key in ("hotels", "lunch", "dinner")})
+        _sync_workspace_itinerary(trip_id)
+        return state.model_dump(mode="json")
+    except Exception as exc:
+        raise _translate_error(exc)
