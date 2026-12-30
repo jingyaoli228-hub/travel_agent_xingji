@@ -37,3 +37,17 @@ def test_verified_then_search(monkeypatch):
     result = xhs_direct.verify("session", "贵阳 小众", "000000")
     assert calls == ["verify", "search"]
     assert len(result["notes"]) == 1
+
+
+def test_index_quota_is_not_empty_results(monkeypatch):
+    import pytest
+    from travel_agent.tools import web_guides
+    class Response:
+        content = b'{"result":{"_meta":{"ai.exa/rateLimited":true}}}'
+
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setattr(web_guides.requests, "post", lambda *args, **kwargs: Response())
+    with pytest.raises(web_guides.IndexUnavailable):
+        web_guides.search_indexed_xhs("贵阳")
