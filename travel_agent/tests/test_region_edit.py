@@ -54,3 +54,15 @@ def test_rank_and_chat(monkeypatch, no_llm):
     assert "千户苗寨" not in str(saved.days)
     assert result["edit_history_start"]==1
     assert len(result["conversation_history"][1:])==4
+
+    # Restore the original two-day allocation and issue the complete request in one turn.
+    workspace_service.seed(trip_id,days,version=3)
+    result=send("第3天去凯里，不想去千户苗寨，想去朗德苗寨。凯里只去一天，第4天重新安排")
+    saved=workspace_service.get(trip_id)
+    assert saved.plan_version==4
+    assert [d.city for d in saved.days]==["贵阳市","贵阳市","凯里市","贵阳市"]
+    assert [i.name for i in saved.days[2].items if i.activity=="attraction"]==["郎德苗寨景区"]
+    assert any(i.activity=="attraction" for i in saved.days[3].items)
+    assert "千户苗寨" not in str(saved.days)
+    assert "第4天" in result["pending_response"]
+    assert "其他天保持不变" not in result["pending_response"]

@@ -149,6 +149,9 @@ Page({
         placesError: (result.results || []).length ? '' : '该关键词暂无可定位的餐厅，请换个菜系或店名' })
     } catch (error) { if (requestId !== this._placeSearchId) return; this.setData({ placesLoading: false, placesError: error.message }) }
   },
+  previewPlayPhoto(event) {
+    wx.previewImage({ urls: this.data.candidatePlay.photos, current: event.currentTarget.dataset.url })
+  },
   previewRestaurant(event) {
     const row = this.data.restaurantCandidates[Number(event.currentTarget.dataset.index)]
     if (row && row.photos && row.photos.length) wx.previewImage({ urls: row.photos, current: event.currentTarget.dataset.url })
@@ -249,7 +252,7 @@ Page({
       const current = this.data.candidatePlay
       if (!current || current.index !== index || current.place_id !== item.place_id) return
       const photos = [...new Set((details.photos || []).filter(url => typeof url === 'string' && /^https:\/\//.test(url)))]
-      this.setData({ candidatePlay: { ...current, notes: guide.visitor_notes || [], guide, photos, loading: false } })
+      this.setData({ candidatePlay: { ...current, story: guide.story, rating: details.rating || current.rating, hours: (details.opening_hours || []).join(" · "), address: details.address, notes: guide.visitor_notes || [], guide, photos, loading: false } })
     } catch (_) {
       const current = this.data.candidatePlay
       if (current && current.index === index) this.setData({ candidatePlay: { ...current, loading: false, guideMessage: '暂无可核实的地点攻略，以下玩法资料如标为示例请以现场信息为准。' } })
@@ -257,7 +260,7 @@ Page({
   },
   copyNote(event) {
     const url = event.currentTarget.dataset.url
-    if (/^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
+    if (/^https:\/\/(?:www\.weather\.com\.cn|gy\.bendibao\.com|zhuanti\.mct\.gov\.cn)\//.test(url) || /^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
   },
   closeCandidatePlay() { this.setData({ candidatePlay: null }) },
   togglePlayExpanded() {

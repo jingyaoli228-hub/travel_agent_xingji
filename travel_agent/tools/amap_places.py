@@ -188,7 +188,7 @@ def dining_fields(poi):
 @tool
 @log_call("tool", "amap_places.search_places")
 def search_places(query: str, location: Optional[str] = None, place_type: Optional[str] = None,
-                  limit: int = 10) -> List[Dict[str, Any]]:
+                  limit: int = 10, center: Optional[str] = None) -> List[Dict[str, Any]]:
     """使用高德地点搜索 2.0 搜索景点、餐厅、酒店和其他 POI。"""
     api_key = _key()
     if not api_key:
@@ -202,7 +202,13 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
     if place_type and _TYPE_MAP.get(place_type):
         params["types"] = _TYPE_MAP[place_type]
     try:
-        response = _amap_get(_SEARCH_URL, params)
+        url = _SEARCH_URL
+        if center and place_type == "restaurant":
+            url = _SEARCH_URL.replace("/text","/around")
+            params.update(location=center, radius=2500, sortrule="distance")
+            if not query:
+                params.pop("keywords")
+        response = _amap_get(url, params)
         response.raise_for_status()
         data = response.json()
     except requests.RequestException as exc:
@@ -213,7 +219,7 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
     if error := _api_error(data):
         return [{"success": False, "error": error}]
     pois = [poi for poi in data.get("pois", []) if _region_matches(poi, location)]
-    if not pois and location:
+    if not pois and location and not center:
         return _nominatim_search(query, location, place_type, limit)
     results: List[Dict[str, Any]] = []
     for poi in pois[:limit]:

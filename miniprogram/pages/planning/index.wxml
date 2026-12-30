@@ -102,8 +102,16 @@
           <view class="play-sheet__eyebrow" bindtap="togglePlayExpanded">当前：{{candidatePlay.choice==='must'?'必去':candidatePlay.choice==='want'?'想去':candidatePlay.choice==='optional'?'可选':'排除'}} · {{candidatePlay.selection_channel==='niche'?'特色探索':'经典热门'}}　{{candidatePlay.expanded?'收起详情 ↑':'展开详情 ↓'}}</view>
           <view class="play-sheet__title">{{candidatePlay.name}}</view>
           <swiper wx:if="{{candidatePlay.photos.length}}" indicator-dots="{{candidatePlay.photos.length > 1}}" style="height:330rpx;margin:16rpx 0">
-            <swiper-item wx:for="{{candidatePlay.photos}}" wx:key="*this"><image src="{{item}}" mode="aspectFill" style="width:100%;height:100%;border-radius:24rpx"/></swiper-item>
+            <swiper-item wx:for="{{candidatePlay.photos}}" wx:key="*this"><image src="{{item}}" mode="aspectFill" style="width:100%;height:100%;border-radius:24rpx" data-url="{{item}}" catchtap="previewPlayPhoto"/></swiper-item>
           </swiper>
+          <view class="place-pick__name" wx:if="{{candidatePlay.rating}}">★ {{candidatePlay.rating}} 分 · 高德地图</view>
+          <view class="place-pick__detail">{{candidatePlay.hours}}</view>
+          <view class="place-pick__detail">{{candidatePlay.address}}</view>
+          <view wx:if="{{candidatePlay.story}}" class="play-block">
+            <view class="play-block__title">历史与看点</view>
+            <view class="play-block__body">{{candidatePlay.story.text}}</view>
+            <view class="place-pick__detail" data-url="{{candidatePlay.story.url}}" catchtap="copyNote">{{candidatePlay.story.source}} · 复制来源 ↗</view>
+          </view>
           <view wx:if="{{candidatePlay.play.background && candidatePlay.play.background !== candidatePlay.play.summary}}" class="play-block__body">{{candidatePlay.play.background}}</view>
           <view wx:if="{{candidatePlay.notes.length}}" class="play-block">
             <view class="play-block__title">游客经验 · 小红书</view>

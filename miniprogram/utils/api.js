@@ -96,6 +96,37 @@ function getResearchStatus(sessionId) {
   return request(`/api/research/status?session_id=${encodeURIComponent(sessionId)}`, { timeout: 15000 })
 }
 
+function getXhsGuides(sessionId) {
+  if (localApi && localApi.getXhsGuides) return localApi.getXhsGuides(sessionId)
+  if (localApi) return Promise.resolve({ mode: 'public_index', notes: [] })
+  return request(`/api/guides/xhs?session_id=${encodeURIComponent(sessionId)}`, { timeout: 45000 })
+}
+
+function getXhsDirectStatus(sessionId) {
+  if (localApi) return Promise.resolve({ state: 'unavailable' })
+  return request(`/api/xhs/status?session_id=${encodeURIComponent(sessionId)}`, { timeout: 45000 })
+}
+
+function startXhsDirect(sessionId, phone) {
+  if (localApi) return Promise.resolve({ state: 'unavailable' })
+  return request('/api/xhs/start', { method: 'POST', data: { session_id: sessionId, phone }, timeout: 65000 })
+}
+
+function verifyXhsDirect(sessionId, code) {
+  if (localApi) return Promise.resolve({ state: 'unavailable' })
+  return request('/api/xhs/verify', { method: 'POST', data: { session_id: sessionId, code }, timeout: 65000 })
+}
+
+function searchXhsDirect(sessionId) {
+  if (localApi) return Promise.resolve({ state: 'unavailable' })
+  return request('/api/xhs/search', { method: 'POST', data: { session_id: sessionId }, timeout: 65000 })
+}
+
+function skipXhsDirect(sessionId) {
+  if (localApi) return Promise.resolve({ state: 'skipped' })
+  return request('/api/xhs/skip', { method: 'POST', data: { session_id: sessionId }, timeout: 15000 })
+}
+
 function prefetchResearch(sessionId, travelRequirement) {
   if (localApi && localApi.prefetchResearch) return localApi.prefetchResearch(sessionId, travelRequirement)
   if (localApi) return Promise.resolve({ status: 'skipped' })
@@ -113,6 +144,10 @@ function getTripOverview(tripId) {
   if (localApi) return localApi.getTripOverview(tripId)
   return request(`/api/trips/${encodeURIComponent(tripId)}/overview`, { timeout: 120000 })
 }
+function getTripDays(tripId) {
+  if (localApi) return localApi.getTripOverview(tripId).then(overview => ({ days: overview.days || [], plan_version: overview.plan_version || 1 }))
+  return request(`/api/trips/${encodeURIComponent(tripId)}/days`, { timeout: 30000 })
+}
 
 function rollbackPatch(tripId, planVersion) {
   if (localApi) return localApi.rollbackPatch(tripId, planVersion)
@@ -123,12 +158,36 @@ function rollbackPatch(tripId, planVersion) {
   })
 }
 
-function autocompletePlaces(query, city, latitude, longitude) {
+function autocompletePlaces(query, city, latitude, longitude, radiusMeters) {
   if (localApi) return localApi.autocompletePlaces(query, city, latitude, longitude)
   const params = [`q=${encodeURIComponent(query)}`, `city=${encodeURIComponent(city || '')}`]
   if (latitude != null) params.push(`latitude=${encodeURIComponent(latitude)}`)
   if (longitude != null) params.push(`longitude=${encodeURIComponent(longitude)}`)
+  if (radiusMeters != null) params.push(`radius_meters=${encodeURIComponent(radiusMeters)}`)
   return request(`/api/places/autocomplete?${params.join('&')}`, { timeout: 30000 })
+}
+
+function discoverStaysDining(city, kind, tier, keyword) {
+  if (localApi && localApi.discoverStaysDining) return localApi.discoverStaysDining(city, kind, tier, keyword)
+  if (localApi) return Promise.resolve({ results: [] })
+  return request(`/api/places/stays-dining?city=${encodeURIComponent(city)}&kind=${encodeURIComponent(kind)}&tier=${encodeURIComponent(tier || 'mid')}&keyword=${encodeURIComponent(keyword || '')}`, { timeout: 45000 })
+}
+
+function selectHotel(tripId, city, placeId, version) {
+  if (localApi) return Promise.resolve({ plan_version: version, days: [] })
+  return request(`/api/trips/${encodeURIComponent(tripId)}/hotels/select`, { method: 'POST',
+    data: { city, place_id: placeId, plan_version: version, request_id: `hotel-${Date.now()}` }, timeout: 120000 })
+}
+
+function mealOptions(tripId, dayId, itemId, keyword) {
+  if (localApi) return Promise.reject(new Error('请联网后选择餐厅'))
+  return request(`/api/trips/${encodeURIComponent(tripId)}/days/${encodeURIComponent(dayId)}/meals/${encodeURIComponent(itemId)}?keyword=${encodeURIComponent(keyword)}`, { timeout: 45000 })
+}
+
+function selectRestaurant(tripId, city, placeId, meal, version, dayId, itemId) {
+  if (localApi) return Promise.resolve({ plan_version: version, days: [] })
+  return request(`/api/trips/${encodeURIComponent(tripId)}/restaurants/select`, { method: 'POST',
+    data: { city, place_id: placeId, meal, day_id: dayId, item_id: itemId, plan_version: version, request_id: `restaurant-${Date.now()}-${meal}` }, timeout: 120000 })
 }
 
 function previewInsert(tripId, dayId, payload) {
@@ -177,6 +236,7 @@ function listTrips(userId) { return localApi ? localApi.listTrips(userId) : requ
 function deleteTrip(tripId) { return localApi ? localApi.deleteTrip(tripId) : request(`/api/trips/${encodeURIComponent(tripId)}`, { method: 'DELETE', timeout: 30000 }) }
 function copyTrip(tripId, userId) { return localApi ? localApi.copyTrip(tripId, userId) : request(`/api/trips/${encodeURIComponent(tripId)}/copy`, { method: 'POST', data: { user_id: userId }, timeout: 30000 }) }
 function getTripInsight(tripId) { return localApi ? localApi.getTripInsight(tripId) : request(`/api/trips/${encodeURIComponent(tripId)}/insight`, { timeout: 30000 }) }
+function getPlaceGuide(placeId) { return request(`/api/places/${encodeURIComponent(placeId)}/guide`, { timeout: 30000 }) }
 function parseXhs(userId, content) { return localApi ? localApi.parseXhs(userId, content) : request('/api/imports/xhs/parse', { method: 'POST', data: { user_id: userId, content }, timeout: 120000 }) }
 function storeXhs(payload) { return localApi ? localApi.storeXhs(payload) : request('/api/imports/xhs/store', { method: 'POST', data: payload, timeout: 60000 }) }
 function listXhsImports() { return localApi && localApi.listXhsImports ? localApi.listXhsImports() : (localApi ? Promise.resolve({ imports: [] }) : request('/api/imports/xhs', { timeout: 30000 })) }
@@ -187,9 +247,12 @@ function ensureDemo() {
 
 module.exports = {
   authenticate: getAccessToken,
-  postChat, getResearchStatus, prefetchResearch, getSession, getPlanningContext, getTripOverview, rollbackPatch,
-  autocompletePlaces, previewInsert, applyPatch, reorderDay, previewReorder, setItemLock, deleteItem,
-  listTrips, deleteTrip, copyTrip, getTripInsight,
+  postChat, getResearchStatus, getXhsGuides, getXhsDirectStatus, startXhsDirect, verifyXhsDirect, searchXhsDirect, skipXhsDirect,
+  prefetchResearch, getSession, getPlanningContext, getTripOverview, getTripDays, rollbackPatch,
+  autocompletePlaces, discoverStaysDining, selectHotel, selectRestaurant, mealOptions, previewInsert, applyPatch, reorderDay, previewReorder, setItemLock, deleteItem,
+  listTrips, deleteTrip, copyTrip, getTripInsight, getPlaceGuide,
   parseXhs, storeXhs, listXhsImports, ensureDemo, isLocalMode: Boolean(localApi),
   demoTripId: localApi ? localApi.DEMO_TRIP_ID : ''
 }
+
+module.exports.applyPlaceAlternatives = (tripId, data) => request(`/api/trips/${encodeURIComponent(tripId)}/place-alternatives`, { method: 'POST', data, timeout: 30000 })

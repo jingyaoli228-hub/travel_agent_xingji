@@ -44,7 +44,7 @@ function isPendingMeal(item) {
 Page({
   copyNote(event) {
     const url = event.currentTarget.dataset.url
-    if (/^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
+    if (/^https:\/\/(?:www\.weather\.com\.cn|gy\.bendibao\.com|zhuanti\.mct\.gov\.cn)\//.test(url) || /^https:\/\/www\.xiaohongshu\.com\/explore\/[a-f0-9]{24}$/.test(url)) wx.setClipboardData({data:url})
   },
   data: {
     tripId: '', navH: 64, loading: true, hasTrip: false, sending: false, offlineNoCache: false,
@@ -186,8 +186,9 @@ Page({
     routes.forEach(route => { routeByFrom[route.from_item_id] = route })
     const items = day.items || []
     const entries = items.map((item, itemIndex) => {
-      const route = routeByFrom[item.item_id] || routes[itemIndex]
-      const next = items[itemIndex + 1]
+      const route = routeByFrom[item.item_id]
+      const next = route ? items.find(i => i.item_id === route.to_item_id) : items.slice(itemIndex+1).find(i => !isPendingMeal(i))
+      const skipped = next && next !== items[itemIndex+1]
       const transportText = (next && next.transport) || ''
       const inferredMode = /步行/.test(transportText) ? 'WALK' : /驾车|打车|出租/.test(transportText) ? 'DRIVE' : /骑行|自行车/.test(transportText) ? 'BICYCLE' : 'TRANSIT'
       const mode = MODE[(route && route.travel_mode) || inferredMode] || MODE.TRANSIT
@@ -204,9 +205,9 @@ Page({
           conflictReason: item.conflict_reason || '',
           draggable: Boolean(item.place_id) && !item.user_locked && !['hotel', 'return_to_hotel'].includes(item.activity)
         }),
-        transit: !samePlace && (route || transportText || next && next.transport_duration_minutes) && next ? {
+        transit: !isPendingMeal(item) && !samePlace && (route || transportText || next && next.transport_duration_minutes) && next ? {
           mode: mode.component,
-          text: routeIsVerified ? `${mode.label} ${minutesLabel(route.duration_minutes)}${route.alternative_mode === 'DRIVE' ? ` · 打车约${minutesLabel(route.alternative_duration_minutes)}` : ''}` : (pendingLocation ? '地点待选，选定后计算交通时间' : `${mode.label}路线待核实`),
+          text: routeIsVerified ? `${skipped ? cleanName(item)+" → "+cleanName(next)+" · " : ""}${mode.label} ${minutesLabel(route.duration_minutes)}${route.alternative_mode === 'DRIVE' ? ` · 打车约${minutesLabel(route.alternative_duration_minutes)}` : ''}` : (pendingLocation ? '地点待选，选定后计算交通时间' : `${mode.label}路线待核实`),
           estimated: !routeIsVerified
         } : null
       }
@@ -270,6 +271,74 @@ Page({
   onDay(event) { this.setData({conversationOpen:false}); this.renderDay(Number(event.detail.index)) },
   onLevel(event) { this.setData({ level: event.detail.level }) },
   onMarker(event) { this.focusById(this._markerToItem && this._markerToItem[event.detail.markerId]) },
+  openMeal(event) {
+    if (this.data.readOnly || this.data.offline || this.data.sorting) return
+    const day = this.data.days[this.data.currentDay]
+    const node = day.raw.items.find(i => i.item_id === event.currentTarget.dataset.id)
+    if (!node) return
+    this.setData({ mealPicker: { dayId: day.dayId, itemId: node.item_id, city: day.raw.city, version: this.data.planVersion,
+      type: node.activity, title: '第' + day.raw.day_number + '天 · ' + (node.activity === 'lunch' ? '午餐' : '晚餐'),
+      current: isPendingMeal(node) ? '待定' : node.name, keyword: '', rows: [] } })
+    return this.searchMeal()
+  },
+  closeMeal() {
+    if (this.data.mealPicker && !this.data.mealPicker.saving) {
+      this._mealSeq = (this._mealSeq || 0) + 1
+      this.setData({ mealPicker: null })
+    }
+  },
+  mealInput(e) { this.setData({ 'mealPicker.keyword': e.detail.value }) },
+  async searchMeal() {
+    const picker = this.data.mealPicker
+    if (!picker || picker.saving) return
+    const seq = this._mealSeq = (this._mealSeq || 0) + 1
+    this.setData({ 'mealPicker.busy': true, 'mealPicker.error': '', 'mealPicker.rows': [] })
+    try {
+      const result = await api.mealOptions(this.data.tripId, picker.dayId, picker.itemId, picker.keyword.trim())
+      if (seq !== this._mealSeq) return
+      const rows = (result.results || []).map(row => Object.assign({},row,{ distance: [
+        row.before_km != null ? '距上一站 '+row.before_km+' km' : '',
+        row.after_km != null ? '距下一站 '+row.after_km+' km' : '',
+        row.detour_km != null ? '多走约 '+row.detour_km+' km' : ''
+      ].filter(Boolean).join(' · ') }))
+      this.setData({ 'mealPicker.rows': rows, 'mealPicker.busy': false,
+        'mealPicker.context': (result.anchors || []).filter(Boolean).join(' → '),
+        'mealPicker.error': rows.length ? '' : '没有找到匹配餐厅，试试店名或菜系。' })
+    } catch (err) {
+      if (seq === this._mealSeq) this.setData({ 'mealPicker.busy': false, 'mealPicker.error': err.message || '搜索失败，请重试' })
+    }
+  },
+  async saveMeal(event) {
+    const picker = this.data.mealPicker
+    if (!picker || picker.saving || picker.busy) return
+    const row = picker.rows[event.currentTarget.dataset.index]
+    if (!row) return
+    this.setData({ 'mealPicker.saving': true, 'mealPicker.error': '' })
+    try {
+      const state = await api.selectRestaurant(this.data.tripId, picker.city, row.place_id, picker.type, picker.version, picker.dayId, picker.itemId)
+      const savedDay = (state.days || []).find(d => d.day_id === picker.dayId)
+      if (!savedDay || !savedDay.items.some(i => i.item_id === picker.itemId && i.place_id === row.place_id)) throw new Error('未确认餐位变更，请刷新后核对')
+      const overview = Object.assign({},this._overview,{ days: state.days, plan_version: state.plan_version, route_segments_by_day: state.route_segments_by_day })
+      this.setData({ mealPicker: null })
+      this.applyOverview(overview, false)
+      try { cache.saveTrip(overview) } catch (_) {}
+      wx.showToast({ title: '已更新'+picker.title, icon: 'none' })
+      await this.loadOverview({silent:true})
+    } catch (err) {
+      if (err.statusCode === 409) {
+        this.setData({ mealPicker: null })
+        await this.loadOverview({silent:true})
+        wx.showToast({ title:'行程有变化，请重新选餐', icon:'none' })
+      } else if (this.data.mealPicker) {
+        this.setData({ 'mealPicker.saving': false, 'mealPicker.error': err.message || '保存失败，请重试' })
+      }
+    }
+  },
+  previewPhoto(e) {
+    const data = e.currentTarget.dataset
+    const photos = this.data.mealPicker ? this.data.mealPicker.rows[data.row].photos : this.data.focusItem.play.photos
+    wx.previewImage({ urls:photos, current:data.url })
+  },
   onCard(event) { this.focusById(event.detail.id) },
 
   focusById(itemId) {
@@ -282,9 +351,9 @@ Page({
       this._beforeCard = {level,latitude,longitude,scale,includePoints,currentDay}
     }
     const entryIndex = this.data.dayEntries.findIndex(row => row.node.item_id === itemId)
-    const nextEntry = this.data.dayEntries[entryIndex + 1]
+    const nextEntry = this.data.dayEntries.slice(entryIndex + 1).find(row => !row.node.pendingMeal)
     const afterText = nextEntry
-      ? `离开后前往${nextEntry.node.displayName}${nextEntry.transit ? `（${nextEntry.transit.text}）` : ''}`
+      ? `离开后前往${nextEntry.node.displayName}${entry.transit ? `（${entry.transit.text}）` : ''}`
       : (this.data.days[this.data.currentDay].raw.accommodation
         ? `当天最后一站；之后可返回住宿点：${this.data.days[this.data.currentDay].raw.accommodation}`
         : '当天最后一站；可按体力安排返程或休息')
@@ -316,10 +385,10 @@ Page({
           { label: '开放时间', value: (details.opening_hours || []).join('；') || '暂未核实，请以景区官方公告为准' },
           { label: '类别', value: details.primary_category || (details.types || []).join('、') || '暂未核实' },
           { label: '电话', value: details.phone_number || '暂未核实' },
-          { label: '入口 / 停车 / 子景点 / 出口 / 历史', value: '当前地点数据源未提供可核验资料，暂不编造；请查看景区官方攻略。' }
+          { label: '高德评分', value: details.rating ? details.rating+' 分' : '暂无评分' }
         ]
         this.setData({ 'focusItem.play': Object.assign({}, this.data.focusItem.play, {
-          photos, guide, notes: result.visitor_notes || [], guideLoading: false,
+          photos, guide, story: result.story, rating: details.rating, notes: result.visitor_notes || [], guideLoading: false,
           guideMessage: photos.length ? '' : '地图数据源暂无照片；攻略字段仅展示已核实信息。',
           sourceStatus: result.source || '地点数据源'
         }) })
@@ -335,7 +404,7 @@ Page({
           .find(entry => entry.place.name === node.displayName && (entry.place.source_url || entry.row.parsed.source_url))
         if (!imported || !this.data.focusItem || this.data.focusItem.item_id !== node.item_id) return
         const source = imported.place.source_url || imported.row.parsed.source_url
-        const enriched = Object.assign({}, play, {
+        const enriched = Object.assign({}, this.data.focusItem.play, {
           sourceStatus: '你的导入笔记',
           sources: [{ title: imported.row.content.slice(0, 60) || '你导入的小红书笔记', url: source }]
         })

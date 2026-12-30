@@ -61,7 +61,16 @@ def place_guide(place_id: str) -> dict[str, Any]:
         import logging
         logging.getLogger(__name__).exception("Visitor guide lookup failed")
         notes = []
-    return {"details": details, "source": details.get("source") or "amap_places", "visitor_notes": notes}
+    stories = {
+        "B035301NFU": ("甲秀楼始建于明代万历年间。站在浮玉桥上看，三层楼阁建在南明河中的岩石上。再走近看白石柱与红色窗棂，楼上的长联记录了贵阳的山水和城市变迁。","中国天气网 · 贵州旅游","https://www.weather.com.cn/guizhou/gzly/lyjdjs/11/90903.shtml"),
+        "B03530P3K2": ("黔灵山的弘福寺由赤松和尚于清康熙年间开创。喜欢古迹可以沿山路看摩崖石刻，再到钟楼找那口从大兴寺迁来的明代铜钟。","贵阳本地宝 · 弘福寺","https://gy.bendibao.com/jingdian/hongfusi/content/"),
+        "B0FFF034T3": ("郎德苗寨位于雷山县。雷山山地多、平地少，苗族村寨依山而建。可以先从寨外看村落与山坡的关系，再走进寨子观察民居和公共空间。","文化和旅游部 · 雷山苗年之旅","https://zhuanti.mct.gov.cn/mmyghcyt2023/hjgn/detail/5020.html")
+    }
+    story = stories.get(place_id)
+    photos = list(dict.fromkeys(url.replace("http://","https://",1) for url in details.get("photos") or []
+                                if isinstance(url,str) and url.startswith(("https://","http://"))))
+    return {"details": {**details,"photos":photos}, "source": details.get("source") or "amap_places",
+            "story":dict(text=story[0],source=story[1],url=story[2]) if story else None,"visitor_notes": notes}
 
 
 def _ensure_workspace(trip_id: str, values=None):
@@ -374,17 +383,20 @@ def get_trip_overview(trip_id: str, background_tasks: BackgroundTasks) -> dict[s
     """One request for the P0 itinerary home, including map and history data."""
     _ensure_workspace(trip_id)
     state = workspace_service.get(trip_id)
-    route_segments_by_day = {key: [segment.model_dump() for segment in rows]
-                             for key, rows in state.route_segments_by_day.items()}
+    graph = get_compiled_graph()
+    snapshot = graph.get_state({"configurable": {"thread_id": trip_id}})
+    values = snapshot.values if snapshot else {}
+    requirement = values.get("travel_requirement") or {}
+    if state.days and requirement.get("arrival_mode") == "飞机" and requirement.get("arrival_time"):
+        state = workspace_service.ensure_arrival(trip_id, requirement)
+    route_segments_by_day = {d.day_id: [segment.model_dump() for segment in state.route_segments_by_day[d.day_id]]
+        for d in state.days if d.day_id in state.route_segments_by_day and
+        workspace_service.routes_match(d,state.route_segments_by_day[d.day_id])}
     routes_pending = any((day.day_id or f"day_{day.day_number}") not in route_segments_by_day for day in state.days)
     if routes_pending and trip_id not in workspace_service._refreshing:
         workspace_service._refreshing.add(trip_id)
         background_tasks.add_task(workspace_service.refresh_routes, trip_id)
 
-    graph = get_compiled_graph()
-    snapshot = graph.get_state({"configurable": {"thread_id": trip_id}})
-    values = snapshot.values if snapshot else {}
-    requirement = values.get("travel_requirement") or {}
     final_plan = values.get("final_plan") or {}
     review = values.get("review_report") or {}
     strict_review = values.get("strict_evaluation") or {}
@@ -600,12 +612,21 @@ def select_hotel(trip_id: str, request: HotelSelectionRequest) -> dict[str, Any]
         raise _translate_error(exc)
 
 
+@router.get("/trips/{trip_id}/days/{day_id}/meals/{item_id}")
+def meal_options(trip_id: str, day_id: str, item_id: str, keyword: str = ""):
+    _ensure_workspace(trip_id)
+    try:
+        return workspace_service.meal_options(workspace_service.day(trip_id,day_id),item_id,keyword)
+    except (PlaceRejected, WorkspaceNotFound) as exc:
+        raise _translate_error(exc)
+
+
 @router.post("/trips/{trip_id}/restaurants/select")
 def select_restaurant(trip_id: str, request: RestaurantSelectionRequest) -> dict[str, Any]:
     _ensure_workspace(trip_id)
     try:
         state = workspace_service.select_restaurant(trip_id, request.city, request.place_id, request.meal,
-                                                    request.current_plan_version, request.request_id)
+                                                    request.current_plan_version, request.request_id, request.day_id, request.item_id)
         _sync_workspace_itinerary(trip_id)
         return state.model_dump()
     except Exception as exc:

@@ -89,7 +89,13 @@
       expanded="{{level==='full'}}" play-duration="{{focusItem.durationLabel}}" steps="{{focusItem.steps}}"
       bind:expand="onExpandNode" bind:close="onCloseNode" bind:action="onNodeAction">
       <view slot="play" wx:if="{{focusItem.play}}" class="play-extra">
-        <scroll-view wx:if="{{focusItem.play.photos.length}}" class="play-extra__photos" scroll-x><image wx:for="{{focusItem.play.photos}}" wx:key="*this" class="play-extra__photo" src="{{item}}" mode="aspectFill" lazy-load></image></scroll-view>
+        <scroll-view wx:if="{{focusItem.play.photos.length}}" class="play-extra__photos" scroll-x><image wx:for="{{focusItem.play.photos}}" wx:key="*this" class="play-extra__photo" src="{{item}}" catchtap="previewPhoto" data-url="{{item}}" mode="aspectFill" lazy-load></image></scroll-view>
+        <view class="play-extra__guide-title" wx:if="{{focusItem.play.rating}}">★ {{focusItem.play.rating}} 分 · 高德地图</view>
+        <view wx:if="{{focusItem.play.story}}" class="play-extra__guide">
+          <view class="play-extra__guide-title">历史与看点</view>
+          <view>{{focusItem.play.story.text}}</view>
+          <view class="play-extra__source" data-url="{{focusItem.play.story.url}}" catchtap="copyNote">{{focusItem.play.story.source}} · 复制来源 ↗</view>
+        </view>
         <view wx:if="{{focusItem.play.notes.length}}" class="play-extra__guide">
           <view class="play-extra__guide-title">游客经验 · 小红书</view>
           <view wx:for="{{focusItem.play.notes}}" wx:key="url">
@@ -115,20 +121,46 @@
       <view wx:if="{{!readOnly}}" class="sort-hint">长按右侧手柄拖动地点；已锁定节点需先解锁</view>
       <block wx:for="{{dayEntries}}" wx:key="index">
         <view class="timeline-row {{sorting && index===dragIndex?'is-dragging':''}}" data-index="{{index}}" bindlongpress="startReorder" bindtouchmove="moveReorder" bindtouchend="endReorder" bindtouchcancel="endReorder">
-          <xj-empty-slot wx:if="{{item.node.pendingMeal}}" time="{{item.node.time}}"
-            label="{{item.node.activity==='dinner'?'晚餐 · 待定':'午餐 · 待定'}}"
-            action-text="" interactive="{{false}}"></xj-empty-slot>
+          <view wx:if="{{item.node.pendingMeal}}" class="meal-slot" data-id="{{item.node.item_id}}" catchtap="openMeal">
+            <text>{{item.node.time}}　{{item.node.activity==='dinner'?'晚餐':'午餐'}} · 待定</text>
+            <text wx:if="{{!readOnly && !offline}}">选餐厅 ›</text>
+          </view>
           <view wx:else class="timeline-card-row"><view class="timeline-card-main"><xj-itinerary-card item-id="{{item.node.item_id}}" time="{{item.node.time}}"
             duration="{{item.node.durationLabel}}" name="{{item.node.displayName}}" meta="{{item.node.meta}}"
             locked="{{item.node.user_locked}}" rating="{{item.node.rating}}"
             conflict="{{item.node.conflictReason}}"
             active="{{focusItem && focusItem.item_id===item.node.item_id}}" bind:tap="onCard"></xj-itinerary-card></view><view wx:if="{{!readOnly && item.node.draggable}}" class="drag-handle">⋮⋮</view></view>
+          <view wx:if="{{!readOnly && !offline && !item.node.pendingMeal && (item.node.activity==='lunch' || item.node.activity==='dinner')}}" class="meal-change" data-id="{{item.node.item_id}}" catchtap="openMeal">更换餐厅 ›</view>
           <xj-transit wx:if="{{item.transit}}" mode="{{item.transit.mode}}"
             text="{{item.transit.text}}" estimated="{{item.transit.estimated}}"></xj-transit>
         </view>
       </block>
     </view>
   </xj-bottom-sheet>
+
+  <view wx:if="{{mealPicker}}" class="meal-mask" catchtap="closeMeal">
+    <view class="meal-panel" catchtap="keepReorderPreview">
+      <view class="meal-header"><text catchtap="closeMeal" class="meal-back">‹ 返回</text><text>{{mealPicker.title}}</text></view>
+      <view class="meal-muted">当前 · {{mealPicker.current}}　返回保留原安排</view>
+      <view class="meal-search"><input placeholder="搜店名、菜系或想吃的菜" value="{{mealPicker.keyword}}" bindinput="mealInput" bindconfirm="searchMeal" confirm-type="search" disabled="{{mealPicker.saving}}"/><text catchtap="searchMeal">搜索</text></view>
+      <view wx:if="{{mealPicker.context}}" class="meal-route">{{mealPicker.context}}</view>
+      <view class="meal-muted">按顺路程度与评分排序 · 直线估算，选定后重算交通</view>
+      <view class="meal-route" wx:if="{{mealPicker.saving || mealPicker.busy}}">{{mealPicker.saving?'正在保存餐位并重算路线…':'正在查找餐厅…'}}</view>
+      <view wx:if="{{mealPicker.error}}" class="meal-error">{{mealPicker.error}}</view>
+      <scroll-view scroll-y class="meal-list">
+        <view wx:for="{{mealPicker.rows}}" wx:key="place_id" class="meal-card">
+          <view class="meal-title">{{item.name}}</view>
+          <view class="meal-route">{{item.cuisine || '餐厅'}} · {{item.rating?item.rating+' 分':'暂无评分'}} {{item.user_rating_count?'('+item.user_rating_count+'条)':''}} · {{item.price_level?'人均约 ¥'+item.price_level:'人均未知'}}</view>
+          <view class="meal-muted">{{item.distance}}</view>
+          <view class="meal-photos"><image wx:for="{{item.photos}}" wx:for-item="photo" wx:for-index="picIndex" wx:key="*this" mode="aspectFill" lazy-load src="{{photo}}" data-row="{{index}}" data-url="{{photo}}" catchtap="previewPhoto"/></view>
+          <view wx:if="{{item.dish_tags}}" class="meal-route">菜品参考 · {{item.dish_tags}}</view>
+          <view class="meal-muted">{{item.opening_hours}}</view>
+          <view class="meal-muted">{{item.address}} · {{item.dining_source || '地图资料'}}</view>
+          <button class="meal-pick" disabled="{{mealPicker.saving}}" data-index="{{index}}" bindtap="saveMeal">选这家</button>
+        </view>
+      </scroll-view>
+    </view>
+  </view>
 
   <view wx:if="{{reorderPreview}}" class="reorder-preview-mask" catchtap="cancelReorderPreview">
     <view class="reorder-preview" catchtap="keepReorderPreview">

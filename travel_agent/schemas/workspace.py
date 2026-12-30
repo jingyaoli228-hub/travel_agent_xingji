@@ -51,6 +51,8 @@ class RouteSegment(BaseModel):
     polyline: List[Dict[str, float]] = Field(default_factory=list)
     status: Literal["REAL_ROUTE", "FALLBACK", "UNAVAILABLE"]
     warning: Optional[str] = None
+    alternative_mode: Optional[str] = None
+    alternative_duration_minutes: Optional[float] = None
 
 
 class VersionedMutation(BaseModel):
@@ -89,6 +91,14 @@ class HotelSelectionRequest(VersionedMutation):
     place_id: str
 
 
+class RestaurantSelectionRequest(VersionedMutation):
+    day_id: Optional[str] = None
+    item_id: Optional[str] = None
+    city: str
+    place_id: str
+    meal: Literal["lunch", "dinner"]
+
+
 class UseRecommendedHotelsRequest(VersionedMutation):
     cities: List[str] = Field(default_factory=list)
 
@@ -101,6 +111,7 @@ class WorkspaceState(BaseModel):
     hotel_selection_status: Literal["NOT_STARTED", "WAITING_USER_SELECTION", "CONFIRMED"] = "NOT_STARTED"
     hotel_candidates_by_city: Dict[str, List[HotelCandidate]] = Field(default_factory=dict)
     selected_hotels_by_city: Dict[str, HotelCandidate] = Field(default_factory=dict)
+    place_alternatives: Dict[str, List[str]] = Field(default_factory=dict)
     pending_patches: Dict[str, Dict[str, Any]] = Field(default_factory=dict)
     applied_request_ids: List[str] = Field(default_factory=list)
     mutation_results: Dict[str, Dict[str, Any]] = Field(default_factory=dict)

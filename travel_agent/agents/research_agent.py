@@ -116,6 +116,10 @@ def map_term(query, destination, region=None):
     for prefix in (destination, region):
         if prefix and term.startswith(prefix + " "):
             term = term[len(prefix):].strip()
+    if any(k in term.lower() for k in ("浮潜", "潜水", "snorkel", "diving")):
+        return "潜水中心"
+    if any(k in term.lower() for k in ("滑翔伞", "paraglid")):
+        return "滑翔伞基地"
     categories = ("观景台", "博物馆", "美术馆", "艺术画廊", "剧场", "公园", "海滩", "冲浪点", "黑胶唱片店",
                   "livehouse", "爵士酒吧", "买手店", "购物中心", "餐厅", "咖啡馆", "酒吧", "市集",
                   "工作坊", "瑜伽馆", "spa", "古镇", "动物园", "植物园", "步行街", "夜市", "古街")

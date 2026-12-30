@@ -1155,11 +1155,16 @@ def result_aggregation_node(state: AgentState) -> Dict[str, Any]:
 
     changed_days = summary.get("changed_days") or []
     lines = ["行程已更新。" if changed_days else "行程没有变化。请指定日期和要替换的地点或区域。"]
-    preserved_days = summary.get("preserved_days") or []
-    if changed_days:
-        lines.append("已调整第" + "、".join(str(d) for d in changed_days) + "天")
-    if preserved_days:
-        lines.append("其他天保持不变")
+    proposed = (aggregated.get("updated_itinerary") or {}).get("days") or []
+    if changed_days and not proposed:
+        changed_days = []
+        lines = ["没有收到可保存的日程，原行程未改。"]
+    for row in proposed:
+        if row.get("day_number") not in changed_days:
+            continue
+        stops = [str(i.get("name") or i.get("location")) for i in row.get("items", [])
+                 if i.get("activity") in ("attraction","lunch","dinner") and i.get("place_id")]
+        lines.append(f"第{row['day_number']}天 · {row.get('city') or ''} " + (" → ".join(stops) or "请核对当天时间安排"))
     candidates = aggregated.get("new_activity_candidates") or []
     day = ((state.get("intent_result") or {}).get("entities") or {}).get("day_index")
     if day and not changed_days and not candidates:
@@ -1178,7 +1183,25 @@ def result_aggregation_node(state: AgentState) -> Dict[str, Any]:
     itinerary_data = aggregated.get("updated_itinerary")
     if itinerary_data and changed_days:
         from travel_agent.api.workspace import workspace_service
-        workspace_service.apply_chat_plan(state["session_id"], itinerary_data.get("days", []))
+        from travel_agent.workspace.service import WorkspaceNotFound
+        try:
+            before = workspace_service.get(state["session_id"])
+        except WorkspaceNotFound:
+            before = None
+        if before:
+            # Only replace targeted days. Keep hotel and restaurant edits from the live workspace.
+            by_day = {row["day_number"]:row for row in proposed}
+            if set(by_day)=={d.day_number for d in before.days}:
+                itinerary_data = {**itinerary_data,"days":[by_day[d.day_number] if d.day_number in changed_days
+                                  else d.model_dump() for d in before.days]}
+        saved = workspace_service.apply_chat_plan(state["session_id"], itinerary_data["days"],
+                                                  expected_version=before.plan_version if before else None)
+        if before and saved.plan_version == before.plan_version:
+            response = "复核后没有发现日程变化，未写入新版本。请指定要替换的地点和日期。"
+        original_ids = {d["day_number"]: d.get("day_id") for d in proposed}
+        itinerary_data = {"days":[{**d.model_dump(), "day_id":original_ids.get(d.day_number)}
+                                  for d in saved.days]}
+        update["itinerary"] = itinerary_data
         final_plan = dict(state.get("final_plan") or {})
         final_plan["itinerary"] = itinerary_data
         update["final_plan"] = final_plan
