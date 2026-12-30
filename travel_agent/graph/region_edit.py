@@ -3,6 +3,7 @@ import re
 
 from pydantic import BaseModel
 from travel_agent.place_policy import permitted
+from travel_agent.graph.day_edits import normalized
 
 
 class Outing(BaseModel):
@@ -17,6 +18,10 @@ def message_text(state):
 
 def outing_scope(state, research, trip):
     text = message_text(state)
+    if "凯里有多天安排" in (state.get("pending_response") or "") and not re.search(r"第.{1,2}天|[Dd]\d",text):
+        previous=[m["content"] for m in state.get("conversation_history",[]) if m.get("role")=="user"]
+        if len(previous)>1:
+            text=previous[-2].replace("朗德","郎德")+"，"+text
     def day_number(m):
         return str("零一二三四五六七八九十".index(m[1])) if not m[1].isdigit() else m[1]
     text = re.sub(r"第([一二三四五六七八九十])天", lambda m: "第"+day_number(m)+"天", text)
@@ -25,7 +30,7 @@ def outing_scope(state, research, trip):
     release = [int(a or b) for a,b,part in mentions if re.search("重新|重排|贵阳|另排|改回|不去凯里",part) and not re.search("郎德|去凯里玩",part)]
     result = Outing(kaili_day=days[0] if days else None, release_days=release)
     llm = getattr(research, "_llm", None)
-    if llm and mentions:
+    if llm and mentions and (not days or len(mentions)>len(days)+len(release)):
         try:
             days_info = [(d.day_number,d.city,[i.name for i in d.items if i.activity=="attraction"]) for d in trip.days]
             parsed = llm.with_structured_output(Outing, method="function_calling").invoke([
@@ -45,6 +50,13 @@ def outing_scope(state, research, trip):
 
 def parse_edit(state):
     message = message_text(state)
+    if re.search("对调|互换|交换|怎么样|多久|多少|为什么|查询|看看|天气|是否",message):
+        return None
+    if "凯里有多天安排" in (state.get("pending_response") or "") and re.fullmatch(r"(是的?|好的?|对|确认|可以|只去一天)[。！]?",message):
+        return "凯里","郎德苗寨景区"
+    if "郎德" in message and not re.search("吗[？?]?$|[？?]$",message) and re.search(r"第.{1,2}天|[Dd]\d",message) and not re.search("不去郎德|不要郎德|不想去郎德|排除郎德",message):
+        if "凯里" in message or "千户" in message or "凯里" in str(state.get("itinerary") or ""):
+            return "凯里","郎德苗寨景区"
     prior = state.get("pending_response") or ""
     if ("郎德" in prior and "凯里" in prior and re.search(r"(?:只|仅).{0,5}(?:一|1)天",message)
             and re.search(r"凯里|第.{1,2}天",message) and not re.search("不去郎德|不要郎德|不去凯里|取消",message)):
@@ -75,6 +87,10 @@ def edit(state, service, research, planner, req):
     trip = service.get(state["session_id"])
     scope = outing_scope(state, research, trip)
     text = message_text(state)
+    if re.search("不动|保持不变|仅改|只改|对调|互换",text) and len([d for d in trip.days if (d.city or "").startswith("凯里")])>1:
+        return reply("只替换当天景点还是把凯里压缩为一天？请确认可重排的日期。原行程未改。")
+    if re.search(r"第\d+天(?:去|改去|改成|回)(?!凯里|郎德|贵阳|雷山|下司|西江)[一-龥]{2}",normalized(text)):
+        return reply("请确认各天目的地，这次不会默认把其他城市改成贵阳。原行程未改。")
     if scope.return_city and scope.return_city.removesuffix("市区").removesuffix("市") not in ("贵阳","凯里"):
         return reply("请确认腾出的日期改去哪个城市，原行程未改。")
     if any(n not in {d.day_number for d in trip.days} for n in [*scope.release_days, scope.kaili_day] if n is not None):
@@ -84,7 +100,11 @@ def edit(state, service, research, planner, req):
             (x.region or "").startswith("凯里") or re.search("千户苗寨|郎德苗寨|下司古镇",x.name or x.location)
             for x in d.items)
     affected = [d for d in trip.days if kaili(d) or d.day_number in scope.release_days or d.day_number == scope.kaili_day]
-    if len(affected)>1 and not re.search(r"(?:只|仅|就|留|压缩|缩到|改成).{0,10}(?:1|一)天|凯里(?:玩|去|待)?(?:1|一)天|请确认苗寨名称", text+(state.get("pending_response") or "")) and not scope.release_days:
+    if set(map(int,re.findall(r"第(\d+)天", normalized(text)))) - set(scope.release_days) - {scope.kaili_day}:
+        return reply("有日期未能匹配到具体安排，请逐日说明目的地。原行程未改。")
+    if scope.kaili_day and scope.kaili_day in scope.release_days:
+        return reply("同一天同时指定保留和重排，请确认哪天去郎德。原行程未改。")
+    if len(affected)>1 and "凯里有多天安排" not in (state.get("pending_response") or "") and not re.search(r"(?:只|仅|就|留|压缩|缩到|改成).{0,10}(?:1|一)天|凯里(?:玩|去|待)?(?:1|一)天|请确认苗寨名称", text+(state.get("pending_response") or "")) and not scope.release_days:
         return reply("凯里有多天安排。要只保留一天游郎德苗寨，其余日期改在贵阳吗？请回复具体日期和天数。原行程未改。")
     if not affected:
         return reply("未找到原行程中的凯里日程，请告诉我想把第几天改成郎德苗寨。原行程未改。")
@@ -122,12 +142,16 @@ def edit(state, service, research, planner, req):
              p.get("place_id") and "贵阳市" in (p.get("address") or "") and permitted(req,p)]
     if len(affected)>1:
         from travel_agent.place_policy import LANDMARKS
+        def enough():
+            return len({p["name"] for p in options} - used) >= (len(affected)-1)*3
         for name in LANDMARKS["贵阳市"]:
+            if enough(): break
             if name not in used and permitted(req,dict(name=name)) and not any(p["name"]==name for p in options):
                 anchor = lookup(name,"贵阳")
                 if anchor:
                     options.append(anchor)
         for category,tag in (("公园","nature"),("古街","architecture"),("步行街","local_life")):
+            if enough(): break
             for place in research._experience_worker(req,tag,category,None,limit=4,region="贵阳"):
                 row = place.model_dump()
                 if row.get("place_id") and "贵阳市" in (row.get("address") or "") and row["name"] != category and permitted(req,row):
@@ -161,6 +185,10 @@ def edit(state, service, research, planner, req):
             built.items=[i for i in built.items if i.activity!="shopping"]
         if not any(x.activity=="attraction" and x.place_id==choice["place_id"] for x in built.items):
             return reply(f"第{day.day_number}天可用时间不足，原行程未改。")
+        if any(i.conflict_reason and i.activity=='departure' for i in built.items) or any(
+            not any(j.activity==i.activity and j.place_id==i.place_id and j.time==i.time for j in built.items)
+            for i in day.items if i.activity in ("arrival","departure") or i.user_locked):
+            return reply(f"第{day.day_number}天的班次或锁定安排有冲突，原行程未改。")
         built.day_id,built.date=day.day_id,day.date
         names = [i.name or i.location for i in built.items if i.activity=="attraction"]
         used.update(names)
@@ -179,5 +207,5 @@ def edit(state, service, research, planner, req):
                p.get("region") not in ("凯里","凯里市") and permitted(req,p)]
     result.update(itinerary=data,final_plan={**(state.get("final_plan") or {}),"itinerary":data},
                   travel_requirement=req.model_dump(),selected_places={**(state.get("selected_places") or {}),"experiences":preserved+new},
-                  latest_diff={"changed_items":changes,"warnings":[]})
+                  latest_diff={"plan_version":saved.plan_version,"changed_items":changes,"warnings":[]})
     return result

@@ -48,7 +48,7 @@ def test_rank_and_chat(monkeypatch, no_llm):
     assert workspace_service.get(trip_id).plan_version==1
     result=send("郎德苗寨景区")
     saved=workspace_service.get(trip_id)
-    assert saved.plan_version==2 and len(saved.days)==4
+    assert saved.plan_version==2 and len(saved.days)==4, result["pending_response"]
     assert [d.city for d in saved.days]==["贵阳市","贵阳市","凯里市","贵阳市"]
     assert [x.name for x in saved.days[2].items if x.activity=="attraction"]==["郎德苗寨景区"]
     assert "千户苗寨" not in str(saved.days)
@@ -66,3 +66,30 @@ def test_rank_and_chat(monkeypatch, no_llm):
     assert "千户苗寨" not in str(saved.days)
     assert "第4天" in result["pending_response"]
     assert "其他天保持不变" not in result["pending_response"]
+    assert [x["day"] for x in result["latest_diff"]["changed_items"]]==[3,4]
+    assert result["latest_diff"]["plan_version"]==4
+    workspace_service.seed(trip_id,days,version=5)
+    result=send("第三天去凯里，第四天回贵阳")
+    saved=workspace_service.get(trip_id)
+    assert saved.plan_version==6, result["pending_response"]
+    assert saved.days[3].city=="贵阳市" and saved.days[3].items
+    assert saved.days[0].items[0].name=="甲秀楼"
+    result=send("D3去贵阳，D9回凯里")
+    assert workspace_service.get(trip_id).plan_version==6
+    assert not result.get("latest_diff")
+    workspace_service.seed(trip_id,days,version=7)
+    result=send("第三天去凯里，只去朗德苗寨")
+    assert "凯里有多天安排" in result["pending_response"]
+    result=send("是的")
+    assert workspace_service.get(trip_id).plan_version==8, result["pending_response"]
+    locked=workspace_service.get(trip_id).days
+    next(i for i in locked[3].items if i.activity=="attraction").user_locked=True
+    workspace_service.seed(trip_id,locked,version=9)
+    result=send("第3天去贵阳，第4天去凯里")
+    assert workspace_service.get(trip_id).plan_version==9
+    assert "锁定" in result["pending_response"]
+    workspace_service.seed(trip_id,days,version=10)
+    result=send("把第1天和第2天的行程对调")
+    saved=workspace_service.get(trip_id)
+    assert saved.plan_version==11,result["pending_response"]
+    assert [i.name for i in saved.days[0].items if i.activity=="attraction"]==["黔灵山公园"]

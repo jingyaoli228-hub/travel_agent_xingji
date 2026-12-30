@@ -648,12 +648,16 @@ Page({
       const beforeVersion = this.data.planVersion
       const result = await api.postChat(this.data.tripId, value, userId)
       await this.loadOverview({ silent: true })
-      const changed = this.data.planVersion > beforeVersion
-      const latestDiff = (result.data && result.data.latest_diff) || {}
+      const diff = (result.data && result.data.latest_diff) || {}
+      const changed = this.data.planVersion > beforeVersion && (!diff.plan_version || diff.plan_version === this.data.planVersion)
+      const latestDiff = changed ? diff : {}
+      const first = (latestDiff.changed_items || []).find(row => row.day)
+      const index = first && this.data.days.findIndex(d => d.raw.day_number === first.day)
+      if (index >= 0 && first) this.renderDay(index)
       this.setData({
         latestDiff,
         conversationOpen: true,
-        messages: messages.concat({ role: 'assistant', content: !changed && /^行程已更新/.test(result.response || '')
+        messages: messages.concat({ role: 'assistant', content: !changed && (diff.plan_version || /^(行程已更新|已保存以下调整|凯里只留一天)/.test(result.response || ''))
           ? '暂未看到行程变化，请刷新核对或指定要修改的日期和地点。' : result.response || '未收到修改结果，请刷新核对。' })
       })
       if (changed) this.selectComponent('#toast').show({ text: '已根据对话更新行程', payload: { undo: true } })

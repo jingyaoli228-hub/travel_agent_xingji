@@ -70,3 +70,19 @@ test('hotel search can return without saving',async()=>{
   page.closeMeal()
   assert.equal(page.data.mealPicker,null)
 })
+test('chat opens the first changed day only after a matching version reload',async()=>{
+  setup()
+  page.data.messages=[]
+  page.data.planVersion=1
+  let shown=-1
+  page.renderDay=i=>{shown=i}
+  page.selectComponent=()=>({show(){}})
+  api.postChat=async()=>({response:'已保存以下调整',data:{latest_diff:{plan_version:2,changed_items:[{day:2}]}}})
+  page.loadOverview=async()=>{}
+  await page.onSend({detail:{value:'改第二天'}})
+  assert.equal(shown,-1)
+  assert.match(page.data.messages.at(-1).content,/暂未/)
+  page.loadOverview=async()=>{page.data.planVersion=2}
+  await page.onSend({detail:{value:'改第二天'}})
+  assert.equal(shown,0)
+})
