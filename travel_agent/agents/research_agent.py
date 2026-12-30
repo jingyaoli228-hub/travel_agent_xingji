@@ -797,9 +797,12 @@ class ResearchOrchestratorAgent:
                     )
                     for row in direct["notes"] if row.get("title") and row.get("url")
                 ], None)
-        from travel_agent.tools.web_guides import search_indexed_xhs
+        from travel_agent.tools.web_guides import IndexUnavailable, search_indexed_xhs
         interests = list(req.experience_preferences or []) + list(req.interests or [])
-        results = search_indexed_xhs(req.destination or "", interests, limit=5)
+        try:
+            results = search_indexed_xhs(req.destination or "", interests, limit=5)
+        except IndexUnavailable:
+            return [], "小红书公开索引暂不可用，继续使用网页攻略与知识库"
         if not results:
             return [], "公开索引未找到可核实的小红书笔记；可继续使用普通网页攻略"
         return ([
