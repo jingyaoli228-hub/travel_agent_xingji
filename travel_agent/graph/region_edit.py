@@ -46,6 +46,9 @@ def outing_scope(state, research, trip):
 def parse_edit(state):
     message = message_text(state)
     prior = state.get("pending_response") or ""
+    if ("郎德" in prior and "凯里" in prior and re.search(r"(?:只|仅).{0,5}(?:一|1)天",message)
+            and re.search(r"凯里|第.{1,2}天",message) and not re.search("不去郎德|不要郎德|不去凯里|取消",message)):
+        return "凯里","郎德苗寨景区"
     if "凯里有多天安排" in prior and re.search(r"只.{0,6}(一|1)天",message) and not re.search("不要|不去郎德", message):
         return "凯里","郎德苗寨景区"
     if "请确认苗寨名称" in prior and re.fullmatch(r"(?:是|就去|确认)?郎德苗寨(?:景区)?[。！]?", message):
@@ -118,9 +121,13 @@ def edit(state, service, research, planner, req):
              p.get("region") in ("贵阳","贵阳市","贵阳市区") and p.get("type")=="landmark" and
              p.get("place_id") and "贵阳市" in (p.get("address") or "") and permitted(req,p)]
     if len(affected)>1:
+        from travel_agent.place_policy import LANDMARKS
+        for name in LANDMARKS["贵阳市"]:
+            if name not in used and permitted(req,dict(name=name)) and not any(p["name"]==name for p in options):
+                anchor = lookup(name,"贵阳")
+                if anchor:
+                    options.append(anchor)
         for category,tag in (("公园","nature"),("古街","architecture"),("步行街","local_life")):
-            if len({p["name"] for p in options}-used) >= 3*(len(affected)-1):
-                break
             for place in research._experience_worker(req,tag,category,None,limit=4,region="贵阳"):
                 row = place.model_dump()
                 if row.get("place_id") and "贵阳市" in (row.get("address") or "") and row["name"] != category and permitted(req,row):
@@ -139,7 +146,14 @@ def edit(state, service, research, planner, req):
             return reply("没有找到符合偏好且不重复的贵阳景点，原行程未改。")
         used.add(choice["name"])
         extras = {} if day is keep else {p["name"]:p for p in options if p["name"] not in used}
-        built=planner._build_day(day.day_number,area,req,list(extras.values()),[],[],[],"TRANSIT",[choice])
+        from math import hypot
+        def extra_rank(p):
+            distance = 50
+            if all(i.get(k) is not None for i in (choice,p) for k in ("latitude","longitude")):
+                distance = hypot((p["latitude"]-choice["latitude"])*111,(p["longitude"]-choice["longitude"])*96)
+            return distance + (3 if p.get("type")==choice.get("type") else 0) - float(p.get("rating") or 0)*0.3
+        pool = sorted(extras.values(),key=extra_rank)
+        built=planner._build_day(day.day_number,area,req,pool,[],[],[],"TRANSIT",[choice])
         hotel = trip.selected_hotels_by_city.get(built.city)
         if hotel:
             service._lock_hotel_nodes(trip.model_copy(update={"days":[built]}),built.city,hotel)

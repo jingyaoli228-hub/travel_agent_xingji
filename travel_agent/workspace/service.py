@@ -693,6 +693,9 @@ class WorkspaceService:
             rows = {r["place_id"]:r for r in self.discover_stays_and_dining(day.city,"restaurant","mid",keyword,report_failure=True)}
         result = []
         for row in rows.values():
+            label = " ".join(str(row.get(k) or "") for k in ("name","amap_category","cuisine"))
+            if not keyword and re.search(r"咖啡|coffee|caf[eé]|伴手礼|特产|茶饮|饮品|奶茶|酒吧|甜品|蛋糕|面包|冰淇淋|冷饮|糕点|便利店|烟酒|茶馆|水果店|烘焙|小卖部",label,re.I):
+                continue
             loc = row.get("location") or {}
             if loc.get("lat") is None or loc.get("lng") is None:
                 continue
@@ -704,6 +707,8 @@ class WorkspaceService:
             rating = float(row.get("rating") or 0)
             confidence = count/(count+30) if count else 0.25
             quality = (rating-4)*confidence if rating else -0.4
+            if not keyword and re.search("中餐厅|正餐|贵州菜|火锅|川菜|家常菜|炒菜|本地菜|黔菜",label):
+                quality += 0.15
             score = detour + 0.25*min(leg,default=0) - 1.2*quality
             if keyword and keyword in row["name"]:
                 score -= 4
@@ -829,7 +834,8 @@ class WorkspaceService:
         with self._lock:
             state = self.get(trip_id)
             day = state.days[0]
-            if (day.city or "").removesuffix("市") != "贵阳" or any(
+            if not ((day.city or "").removesuffix("市") == "贵阳" or any(
+                    (i.region or "").startswith("贵阳") for i in day.items)) or any(
                     i.activity=="arrival" or "机场" in (i.name or i.location) for i in day.items):
                 return state
             t = requirement.get("arrival_time")

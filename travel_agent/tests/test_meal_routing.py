@@ -35,6 +35,7 @@ def test_route_detour_first():
     day=DayPlan(day_number=1,city="贵阳市",items=[node("attraction","甲秀楼",106.71),
         node("lunch","午餐待定"),node("hotel","酒店甲",106.74)])
     s.place_search_provider=lambda **kw:[dict(place_id=name,name=name,rating=rating,location=dict(lat=26.5,lng=x))
-        for name,rating,x in [("远",5,106.9),("沿途",4.6,106.72)]]
+        for name,rating,x in [("远",5,106.9),("沿途",4.6,106.72),("咖啡店",5,106.71),("伴手礼",5,106.71)]]
     rows=s.meal_options(day,day.items[1].item_id,"")["results"]
+    assert len(rows)==2
     assert rows[0]["name"]=="沿途" and rows[0]["detour_km"]==0
