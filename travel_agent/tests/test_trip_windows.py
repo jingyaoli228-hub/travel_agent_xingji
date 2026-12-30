@@ -92,3 +92,20 @@ def test_existing_ticket_and_hotel_replacement():
     with pytest.raises(PlaceRejected):
         s.select_terminal("test-36",dict(departure_mode="飞机",departure_time="18:30"),"departure","train",3,"bad")
     assert s.get("test-36").plan_version==3
+
+
+def test_terminal_route_recovers_from_throttle(monkeypatch):
+    from travel_agent.tools import amap_routes
+    from unittest.mock import Mock
+    monkeypatch.setattr(amap_routes,"get_settings",lambda:Mock(amap_web_service_key="test"))
+    calls=[]
+    def fake(*args,**kwargs):
+        calls.append(1)
+        response=Mock()
+        response.json.return_value=({"status":"0","infocode":"10021"} if len(calls)==1 else
+            {"status":"1","route":{"paths":[{"distance":"1000","cost":{"duration":"120"},"steps":[]}]}})
+        return response
+    monkeypatch.setattr(amap_routes,"_amap_get",fake)
+    monkeypatch.setattr(amap_routes.time,"sleep",lambda *_:None)
+    result=amap_routes.calculate_route.invoke(dict(origin="106.7,26.5",destination="106.8,26.5",mode="DRIVE"))
+    assert len(calls)==2 and result["duration_minutes"]==2

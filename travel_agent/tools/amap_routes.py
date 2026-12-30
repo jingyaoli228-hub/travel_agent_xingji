@@ -10,7 +10,8 @@ from langchain_core.tools import tool
 
 from travel_agent.config.settings import get_settings
 from travel_agent.schemas.tool_results import GeoPoint, RouteResult, RouteStep
-from travel_agent.tools.amap_places import search_places
+from travel_agent.tools.amap_places import search_places, _amap_get
+import time
 from travel_agent.utils.logging import get_logger, log_call
 
 _TIMEOUT = 12
@@ -27,27 +28,42 @@ def _coordinate(value: str) -> Optional[Tuple[str, Optional[str]]]:
     if not rows or rows[0].get("success") is False or not rows[0].get("location"):
         return None
     loc = rows[0]["location"]
-    return f"{loc['lng']},{loc['lat']}", rows[0].get("city")
+    return f"{loc['lng']},{loc['lat']}", rows[0].get("city_code")
+
+
+def _append_polyline(value: Any, points: List[GeoPoint]) -> None:
+    """Read AMap geometry from walking/driving steps and transit segments."""
+    if not isinstance(value, dict):
+        return
+    encoded = value.get("polyline")
+    if encoded:
+        for pair in str(encoded).split(";"):
+            try:
+                lng, lat = pair.split(",", 1)
+                point = GeoPoint(lat=float(lat), lng=float(lng))
+                if not points or point != points[-1]:
+                    points.append(point)
+            except (TypeError, ValueError):
+                continue
+    for key in ("steps", "segments", "walking", "bus", "buslines", "railway", "taxi", "ferry", "entrance", "exit"):
+        child = value.get(key)
+        if isinstance(child, list):
+            for item in child:
+                _append_polyline(item, points)
+        elif isinstance(child, dict):
+            _append_polyline(child, points)
 
 
 def _polyline(paths: List[Dict[str, Any]]) -> List[GeoPoint]:
     points: List[GeoPoint] = []
     for path in paths:
-        for step in path.get("steps") or []:
-            for pair in str(step.get("polyline") or "").split(";"):
-                try:
-                    lng, lat = pair.split(",", 1)
-                    point = GeoPoint(lat=float(lat), lng=float(lng))
-                    if not points or point != points[-1]:
-                        points.append(point)
-                except ValueError:
-                    continue
+        _append_polyline(path, points)
     return points
 
 
 @tool
 @log_call("tool", "amap_routes.calculate_route")
-def calculate_route(origin: str, destination: str, mode: str = "TRANSIT") -> Dict[str, Any]:
+def calculate_route(origin: str, destination: str, mode: str = "TRANSIT", city: Optional[str] = None) -> Dict[str, Any]:
     """使用高德路线规划 2.0 计算国内步行、驾车、公交或骑行路线。"""
     key = get_settings().amap_web_service_key
     if not key:
@@ -60,14 +76,21 @@ def calculate_route(origin: str, destination: str, mode: str = "TRANSIT") -> Dic
         return {"success": False, "error": f"无法在高德中定位「{origin}」或「{destination}」。"}
     params: Dict[str, Any] = {"key": key, "origin": start[0], "destination": end[0], "show_fields": "cost,polyline"}
     if travel_mode == "TRANSIT":
-        if not start[1] or not end[1]:
-            return {"success": False, "error": "公交规划需要高德可识别的国内起终点城市。"}
-        params.update({"city1": start[1], "city2": end[1]})
+        city_location = _coordinate(city) if city else None
+        city_code = city_location[1] if city_location else None
+        city1, city2 = start[1] or city_code, end[1] or city_code
+        if not city1 or not city2:
+            return {"success": False, "error": "公交规划缺少高德 citycode；无法核实公交路线。"}
+        params.update({"city1": city1, "city2": city2})
     url = f"https://restapi.amap.com/v5/direction/{_ENDPOINTS[travel_mode]}"
     try:
-        response = requests.get(url, params=params, timeout=_TIMEOUT)
-        response.raise_for_status()
-        data = response.json()
+        for attempt in range(3):
+            response = _amap_get(url,params)
+            response.raise_for_status()
+            data = response.json()
+            if str(data.get("infocode")) not in ("10021","10019","10020") or attempt==2:
+                break
+            time.sleep(1.1*(attempt+1))
     except requests.RequestException as exc:
         _logger.error("amap routes request failed: %s", exc)
         return {"success": False, "error": f"高德路线规划请求失败: {exc}"}

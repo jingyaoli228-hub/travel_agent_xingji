@@ -43,6 +43,8 @@ class TTLCache:
         if cached and cached[0] > now:
             return copy.deepcopy(cached[1])
         value = loader()
+        if isinstance(value,dict) and value.get("success") is False:
+            return value
         self._values[key] = (now + ttl, copy.deepcopy(value))
         return value
 
