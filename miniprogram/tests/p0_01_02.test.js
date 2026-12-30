@@ -312,3 +312,12 @@ test('T08: a new request replaces the previous pending trip', async () => {
   assert.notEqual(page._tripId, 'trip-old')
   assert.equal(storage['travel-agent:planning-trip-id'], page._tripId)
 })
+
+test('HTTP 471 after SMS uses labelled public results without resending a code', async () => {
+  const { page } = mount([])
+  page._tripId = 'trip-confirmed'
+  await page.handleXhsAction({ state: 'login_blocked' })
+  assert.equal(page.data.showXhsSheet, false)
+  assert.match(page.data.xhsInfo, /未放行登录/)
+  assert.match(page.data.xhsNotes[0].title, /公开索引/)
+})

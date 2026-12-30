@@ -7,6 +7,7 @@
     <view class="flow__title">想去哪儿玩？</view>
     <view class="flow__sub">一句话告诉我，剩下的我来排</view>
     <view wx:if="{{pendingTripId}}" class="requirement-card" bindtap="resumePreviousTrip">上次行程尚未完成，点此继续；也可以直接填写下方内容新建行程。</view>
+    <view wx:if="{{resumeError}}" class="play-unknown">{{resumeError}}</view>
     <textarea class="prompt-box" value="{{prompt}}" maxlength="500" auto-height
       placeholder="例如：10/24 和朋友去北京 3 天，喜欢人文古迹，别太累" bindinput="onPromptInput"></textarea>
     <view class="quick-title">试试这样说</view>
@@ -23,6 +24,7 @@
       <view class="section-title">还差一点信息</view>
       <view class="clarification-card__question">{{clarificationText}}</view>
     </view>
+    <view wx:if="{{resumeError}}" class="play-unknown">{{resumeError}}</view>
     <textarea class="prompt-box" value="{{clarificationReply}}" maxlength="300" auto-height
       placeholder="例如：2 人，预算 6000 元" bindinput="onClarificationInput"></textarea>
     <xj-button type="primary" block loading="{{busy}}" disabled="{{!clarificationReply}}" bind:tap="submitClarification">继续</xj-button>
@@ -63,6 +65,7 @@
     <view class="flow__title">{{requirement.destination || '你的行程'}} {{daySkeletons.length}} 日游</view>
     <view class="flow__sub">{{progressText}}</view>
     <view wx:if="{{xhsInfo}}" class="xhs-info">{{xhsInfo}}</view>
+    <view wx:if="{{xhsNotes.length}}" class="xhs-sources"><view class="section-title">小红书补充攻略 · {{xhsNotes.length}} 条</view><view wx:for="{{xhsNotes}}" wx:key="url" class="xhs-note" data-index="{{index}}" bindtap="copyXhsLink"><text class="xhs-note__title">{{item.title}}</text><text class="xhs-note__excerpt">{{item.snippet || item.excerpt || '点此复制笔记链接'}}</text></view></view>
     <view class="xhs-entry" bindtap="searchXhsNow">{{xhsBusy?'正在搜索小红书…':'搜索小红书补充攻略 ›'}}</view>
     <view class="progress-track"><view class="progress-track__fill" style="width:{{(progressStep + 1) * 20}}%"></view></view>
     <view wx:for="{{daySkeletons}}" wx:key="day" class="day-skeleton {{item.ready?'is-ready':''}}">
@@ -146,13 +149,24 @@
     <view class="section-title">搜索餐厅</view>
     <input class="line-input" value="{{restaurantKeyword}}" placeholder="菜系或餐厅名，如杭帮菜" bindinput="onRestaurantKeyword" confirm-type="search" bindconfirm="searchRestaurants" />
     <xj-button type="secondary" block loading="{{placesLoading}}" bind:tap="searchRestaurants">搜索真实餐厅</xj-button>
+    <view wx:if="{{placeCities.length > 1}}" class="option-row">
+      <view wx:for="{{placeCities}}" wx:key="*this" class="style-option {{placeCity===item?'is-selected':''}}" data-city="{{item}}" bindtap="switchPlaceCity">{{item}}</view>
+    </view>
     <view wx:if="{{placesError}}" class="play-unknown">{{placesError}}</view>
     <view wx:for="{{restaurantCandidates}}" wx:key="place_id" class="place-pick {{alternativeIds[restaurantMeal+':'+item.place_id]?'is-picked':''}}" data-index="{{index}}" bindtap="chooseRestaurant">
       <view class="place-pick__name">{{item.name}} {{alternativeIds[restaurantMeal+':'+item.place_id]?'✓':''}}</view>
-      <view class="place-pick__detail">{{item.address}} · {{item.rating?item.rating+' 分':'评分待核实'}} · 价格以商家为准</view>
+      <view class="place-pick__detail">{{item.cuisine || '餐厅'}} · {{item.rating?item.rating+' 分':'暂无评分'}} · {{item.price_level?'人均约 ¥'+item.price_level:'人均未知'}}</view>
+      <view class="dining-photos" wx:if="{{item.photos.length}}">
+        <image wx:for="{{item.photos}}" wx:for-item="photo" wx:for-index="photoIndex" wx:key="*this" lazy-load mode="aspectFill" src="{{photo}}" data-index="{{index}}" data-url="{{photo}}" catchtap="previewRestaurant"/>
+      </view>
+      <view class="place-pick__detail" wx:if="{{item.dish_tags}}">菜品参考 · {{item.dish_tags}}</view>
+      <view class="place-pick__detail" wx:if="{{item.opening_hours}}">{{item.opening_hours}}</view>
+      <view class="place-pick__detail">{{item.address}}</view>
+      <view class="place-pick__detail" wx:if="{{item.dining_source}}">{{item.dining_source}}提供 · 菜单和价格以到店为准</view>
     </view>
     <view class="requirement-card"><view>餐厅备选（点击移除）</view><view wx:for="{{restaurantAlternatives.lunch}}" wx:key="place_id" data-kind="lunch" data-id="{{item.place_id}}" bindtap="removeAlternative">午餐 · {{item.name}} ×</view><view wx:for="{{restaurantAlternatives.dinner}}" wx:key="place_id" data-kind="dinner" data-id="{{item.place_id}}" bindtap="removeAlternative">晚餐 · {{item.name}} ×</view></view>
     <view class="section-title">补充要求</view>
+    <view wx:if="{{resumeError}}" class="play-unknown">{{resumeError}}</view>
     <textarea class="prompt-box" value="{{restaurantNotes}}" maxlength="300" auto-height placeholder="忌口、口味或用餐要求" bindinput="onRestaurantNotes"></textarea>
     <xj-button type="primary" block bind:tap="continueRestaurants">下一步：选择酒店</xj-button>
   </view>
@@ -163,6 +177,9 @@
     <view class="option-row"><view wx:for="{{hotelOptions}}" wx:key="value" class="style-option {{hotelTier===item.value?'is-selected':''}}" data-value="{{item.value}}" bindtap="chooseHotelTier">{{item.label}}</view></view>
     <input class="line-input" value="{{hotelKeyword}}" placeholder="偏好品牌或酒店名，如全季酒店" bindinput="onHotelKeyword" confirm-type="search" bindconfirm="searchHotels" />
     <xj-button type="secondary" block loading="{{placesLoading}}" bind:tap="searchHotels">搜索酒店</xj-button>
+    <view wx:if="{{placeCities.length > 1}}" class="option-row">
+      <view wx:for="{{placeCities}}" wx:key="*this" class="style-option {{placeCity===item?'is-selected':''}}" data-city="{{item}}" bindtap="switchPlaceCity">{{item}}</view>
+    </view>
     <view wx:if="{{placesError}}" class="play-unknown">{{placesError}}</view>
     <view wx:for="{{hotelCandidates}}" wx:key="place_id" class="place-pick {{alternativeIds['hotels:'+item.place_id]?'is-picked':''}}" data-index="{{index}}" bindtap="chooseHotel">
       <view class="place-pick__name">{{item.name}} {{alternativeIds['hotels:'+item.place_id]?'✓':''}}</view>
@@ -203,7 +220,7 @@
         <view class="play-link" bindtap="confirmXhs">重新发送验证码</view>
       </view>
       <view wx:elif="{{xhsState==='loading'}}" class="panel-sub">正在登录并检索本行程相关笔记…</view>
-      <view wx:elif="{{xhsState==='failed'}}"><view class="panel-sub">{{xhsError}}</view><xj-button type="secondary" block bind:tap="retryXhs">我已处理，重试</xj-button></view>
+      <view wx:elif="{{xhsState==='failed'}}"><view class="panel-sub">{{xhsError}}</view><xj-button type="secondary" block bind:tap="retryXhs">重新搜索</xj-button></view>
       <view wx:if="{{xhsError && xhsState!=='failed'}}" class="xhs-error">{{xhsError}}</view>
       <view class="play-link" bindtap="skipXhs">跳过，用联网攻略与知识库继续</view>
     </view>

@@ -81,20 +81,20 @@ _DEFAULT_CATEGORY_LABEL = "小众体验"
 # per tag (unlike the old broad "{dest} 景点" query) because we're now
 # searching for something narrow on purpose.
 _TAG_QUERY_MAP: Dict[str, List[Tuple[str, Optional[str]]]] = {
-    "landmark": [("{dest} 地标景点", "tourist_attraction")],
-    "culture": [("{dest} 博物馆 历史文化", "museum"), ("{dest} 展览 艺术画廊", None), ("{dest} 演出 剧场", None)],
+    "landmark": [("{dest} 古镇", "tourist_attraction")],
+    "culture": [("{dest} 博物馆", "museum"), ("{dest} 美术馆", "art_gallery"), ("{dest} 演出 剧场", None)],
     "nature": [("{dest} 公园 自然风光", "park")],
     "beach": [("{dest} 海滩", None)],
     "surf": [("{dest} surf spot 冲浪点", None)],
     "music": [("{dest} 黑胶唱片店", None), ("{dest} livehouse 音乐现场", None), ("{dest} 爵士酒吧", "bar")],
-    "shopping": [("{dest} 潮牌店 买手店", "clothing_store"), ("{dest} 购物街区", "shopping_mall")],
+    "shopping": [("{dest} 潮牌店 买手店", "clothing_store"), ("{dest} 购物中心", "shopping_mall")],
     "food": [("{dest} 餐厅美食", "restaurant"), ("{dest} 特色咖啡馆", "cafe")],
     "nightlife": [("{dest} 酒吧 夜生活", "night_club")],
-    "architecture": [("{dest} 历史建筑 建筑摄影", "tourist_attraction")],
-    "photography": [("{dest} 风景名胜 摄影打卡", "tourist_attraction")],
-    "local_life": [("{dest} 本地生活 街区漫步", None), ("{dest} 市集 社区活动", None)],
+    "architecture": [("{dest} 古街", None)],
+    "photography": [("{dest} 观景台", None)],
+    "local_life": [("{dest} 步行街", None), ("{dest} 市集 社区活动", None)],
     "workshop": [("{dest} 手作工作坊 体验课程", None)],
-    "wellness": [("{dest} 瑜伽课程 疗愈", None), ("{dest} 冥想 spa", None)],
+    "wellness": [("{dest} 瑜伽馆", None), ("{dest} 冥想 spa", None)],
 }
 # Requirement Agent's `experience_preferences` can carry a couple of tags one
 # level finer than the canonical `EXPERIENCE_TYPES` taxonomy (see
@@ -108,6 +108,36 @@ _BASELINE_TAGS = ["landmark", "culture", "nature", "shopping", "food"]
 # travel_agent/agents/query_generation.py. Stateless (no LLM client, no
 # per-request state), so a single module-level instance is safe to share.
 _query_generator = QueryGenerator()
+
+
+def map_term(query, destination, region=None):
+    """Only concrete categories or named places go to map discovery."""
+    term = query.strip()
+    for prefix in (destination, region):
+        if prefix and term.startswith(prefix + " "):
+            term = term[len(prefix):].strip()
+    categories = ("观景台", "博物馆", "美术馆", "艺术画廊", "剧场", "公园", "海滩", "冲浪点", "黑胶唱片店",
+                  "livehouse", "爵士酒吧", "买手店", "购物中心", "餐厅", "咖啡馆", "酒吧", "市集",
+                  "工作坊", "瑜伽馆", "spa", "古镇", "动物园", "植物园", "步行街", "夜市", "古街")
+    if any(word in term for word in ("小众", "推荐", "打卡", "攻略", "景点", "历史文化", "本地生活",
+                                      "摄影", "风景名胜", "自然风光", "历史建筑", "旅行体验")):
+        return next((c for c in categories if c in term.split()), "")
+    return next((c for c in categories if c in term), "")
+
+
+def concrete_name(name, city):
+    import re
+    term = name.removeprefix(city or "").strip()
+    return 2 <= len(term) <= 40 and not re.search(
+        r"小众|攻略|推荐|打卡|公司|景点|旅游路线|^市?(历史文化|自然风光|地标|美食|本地生活|摄影|景区|旅行体验)$", term)
+
+
+def guide_names(evidence):
+    names = [r["name"] for r in evidence["niche_pois"] + evidence["play_meta"]]
+    names.extend(r[k] for r in evidence["soft_order_evidence"] for k in ("before", "after"))
+    return list(dict.fromkeys(n for n in names if 2 <= len(n) <= 32 and not any(
+        w in n for w in ("小众", "攻略", "推荐", "历史文化", "景点", "公司", "打卡"))))
+
 
 # Cap on how many experiences get LLM-polished Activity Card prose per
 # `enrich_activity_cards` call -- see that method's docstring for why.
@@ -387,6 +417,8 @@ class ResearchOrchestratorAgent:
         """Resolve every explicit must-go term to one best real AMap POI."""
         resolved: List[TravelExperience] = []
         for requested in req.requested_places:
+            if not concrete_name(requested, req.destination):
+                continue
             raw = get_tool_manager().call(
                 search_places,
                 {"query": f"{req.destination} {requested}", "location": req.destination, "limit": 8},
@@ -434,13 +466,27 @@ class ResearchOrchestratorAgent:
         exclude: Optional[List[str]] = None,
         limit: int = 6,
         region: Optional[str] = None,
+        verified_name: bool = False,
     ) -> List[TravelExperience]:
         from travel_agent.place_policy import city_scope, permitted
-        scope = city_scope(region)
+        from travel_agent.place_policy import LANDMARKS
+        if verified_name and not concrete_name(query, req.destination):
+            return []
+        anchors = LANDMARKS.get(city_scope(region or req.destination), [])
+        if anchors and query.endswith(" 景点") and region and query == f"{req.destination} {region} 景点":
+            query = next((a for a in anchors if a != "西江千户苗寨"), anchors[0])
+        if not verified_name and not any(query in group for group in LANDMARKS.values()) and query != "郎德苗寨景区":
+            query = map_term(query, req.destination, region)
+            if not query or query in (req.excluded_places or []):
+                return []
+        scope = city_scope(region or req.destination)
+        if region and not scope and not verified_name:
+            locality = _compact_region_hint(region)
+            if locality and re.fullmatch(r"[一-龥]{1,10}(?:区|市|县|镇|街道)", locality) and not any(
+                word in locality for word in ("小众", "历史文化", "景点", "风景", "本地")):
+                query = f"{locality} {query}"
         if scope == "凯里市" and query in ("西江千户苗寨", "郎德苗寨景区"):
             scope = "雷山县"
-        if scope:
-            query = query.replace(f"{req.destination} {region}", scope)
         exclude_set = set(exclude or [])
         raw = get_tool_manager().call(
             search_places,
@@ -740,7 +786,8 @@ class ResearchOrchestratorAgent:
         if session_id:
             from travel_agent.tools import xhs_direct
 
-            query = f"{req.destination or ''} 旅游攻略 行程路线".strip()
+            from travel_agent.tools.web_guides import social_query
+            query = social_query(req.destination or "", list(req.interests or []) + list(req.experience_preferences or []))
             direct = xhs_direct.wait_for_trip(session_id, query)
             if direct.get("state") == "done" and direct.get("notes"):
                 return ([
@@ -971,7 +1018,8 @@ class ResearchOrchestratorAgent:
 
     # -- Orchestration ------------------------------------------------
     def _discover_specialties(
-        self, req: TravelRequirement, region: Optional[str], memory_context: Optional[MemoryContext]
+        self, req: TravelRequirement, region: Optional[str], memory_context: Optional[MemoryContext],
+        poi_names: Optional[List[str]] = None,
     ) -> Tuple[List[str], List[str]]:
         """Round-6: before falling back to the generic baseline search plan,
         ask the `travel_guides` RAG knowledge base (+ profile, for
@@ -1012,7 +1060,9 @@ class ResearchOrchestratorAgent:
             from travel_agent.rag.schemas import RetrievalContext
 
             profile_hint = flatten_profile_statements(memory_context.profile_statements) if memory_context else {}
-            query_text = f"{dest_label} 有什么特色玩法和本地体验"
+            from travel_agent.tools.web_guides import discovery_terms
+            focus = discovery_terms(list(req.interests or []) + list(req.experience_preferences or []))
+            query_text = f"{dest_label} {focus} 具体景区名称 特色玩法和本地体验"
             rewritten = rewrite_query(
                 query_text, travel_requirement=req, user_profile=profile_hint,
                 retrieval_mode="RAG_AND_WEB", llm=None,
@@ -1040,6 +1090,9 @@ class ResearchOrchestratorAgent:
                 for topic in (chunk.metadata.get("activity_topics") or "").split("|"):
                     if topic and topic not in topics:
                         topics.append(topic)
+                poi = chunk.metadata.get("canonical_place_name")
+                if poi_names is not None and isinstance(poi, str) and concrete_name(poi, req.destination) and poi not in poi_names:
+                    poi_names.append(poi)
                 title = chunk.metadata.get("source_title")
                 if title and title not in titles:
                     titles.append(title)
@@ -1107,7 +1160,13 @@ class ResearchOrchestratorAgent:
         base_exclude = list(extra_exclude or []) + list(req.excluded_places or [])
         strategy = self._plan_destination_search(req) if regions == [None] else _DestinationSearchStrategy()
         for region in regions:
-            topics, _evidence_titles = self._discover_specialties(req, region, memory_context)
+            rag_names = []
+            topics, _evidence_titles = self._discover_specialties(req, region, memory_context, rag_names)
+            for name in rag_names[:3]:
+                if any(x and x in name for x in base_exclude) or any(e.name == name for e in experiences):
+                    continue
+                matches = self._experience_worker(req, "landmark", name, None, region=region, limit=3, verified_name=True)
+                experiences.extend(e for e in matches if e.name == name and e.place_id)
             region_candidate = self._region_candidate_for(req, region, topics)
 
             plan = self._build_search_plan(req, region=region)
@@ -1144,7 +1203,11 @@ class ResearchOrchestratorAgent:
             deduped_plan: List[Tuple[str, str, Optional[str]]] = []
             seen_queries: set = set()
             for entry in plan:
-                query_key = entry[1].strip().lower()
+                area = area_by_query.get(entry[1], region)
+                term = map_term(entry[1], req.destination, area)
+                if not term:
+                    continue
+                query_key = (area, term)
                 if query_key in seen_queries:
                     continue
                 seen_queries.add(query_key)
@@ -1152,7 +1215,7 @@ class ResearchOrchestratorAgent:
             plan = deduped_plan[:10]
 
             from travel_agent.place_policy import LANDMARKS, city_scope
-            for anchor in LANDMARKS.get(city_scope(region), []):
+            for anchor in LANDMARKS.get(city_scope(region or req.destination), []):
                 if any(e.name == anchor for e in experiences) or any(x and x in anchor for x in base_exclude):
                     continue
                 matches = self._experience_worker(req, "landmark", anchor, None, region=region, limit=3)
@@ -1257,14 +1320,16 @@ class ResearchOrchestratorAgent:
         all_sources = [e.source for e in experiences] + web_notes + social_notes
         from travel_agent.knowledge_base.guides import merge_evidence
         guide_evidence = merge_evidence(req.destination or "", web_notes + social_notes)
-        niche_queries = [f"{req.destination} {row['name']}" for row in guide_evidence["niche_pois"][:3]]
-        niche_queries.append(f"{req.destination} 历史文化街区")
+        niche_names = {row["name"] for row in guide_evidence["niche_pois"]}
         niche_found: List[TravelExperience] = []
         known_names = {e.name for e in experiences}
-        for query in niche_queries[:4]:
-            for item in self._experience_worker(req, "local_life", query, None, limit=4):
-                if item.name not in known_names:
-                    item.popularity_level = "niche"
+        queries = [n for n in guide_names(guide_evidence) if n not in known_names]
+        for query in queries[:5]:
+            for item in self._experience_worker(req, "local_life", query, None, limit=4, verified_name=True):
+                if item.name == query and item.place_id and item.name not in known_names:
+                    if query in niche_names:
+                        item.popularity_level = "niche"
+                    all_sources.append(item.source)
                     niche_found.append(item)
                     known_names.add(item.name)
         if niche_found:

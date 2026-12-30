@@ -42,6 +42,12 @@ class ResearchPrefetchRequest(BaseModel):
     travel_requirement: Dict[str, Any]
 
 
+class XhsActionRequest(BaseModel):
+    session_id: str
+    phone: Optional[str] = None
+    code: Optional[str] = None
+
+
 def _config_for(session_id: str) -> Dict[str, Any]:
     return {"configurable": {"thread_id": session_id}}
 
@@ -145,6 +151,7 @@ def run_chat_turn(
         graph.update_state(
             config,
             {"user_message": message, "conversation_history": [{"role": "user", "content": message}]},
+            **({"as_node": "final_output"} if existing_state.values.get("itinerary") and existing_state.values.get("stage") in ("done", "post_plan_feedback") else {}),
         )
         graph.invoke(None, config)
 
@@ -202,11 +209,88 @@ def research_status(session_id: str) -> Dict[str, Any]:
 
 @router.post("/api/research/prefetch")
 def prefetch_research(req: ResearchPrefetchRequest) -> Dict[str, Any]:
-    """Start destination research while preference chips are on screen."""
+    """Only allow prefetch after the authoritative session is confirmed."""
     from travel_agent.schemas.travel_requirement import TravelRequirement
 
+    snapshot = get_compiled_graph().get_state(_config_for(req.session_id))
+    confirmed = (snapshot.values or {}).get("travel_requirement", {}) if snapshot else {}
+    if not confirmed.get("confirmed"):
+        raise HTTPException(status_code=409, detail="请先确认旅行偏好")
     requirement = TravelRequirement(**req.travel_requirement)
+    if not requirement.confirmed:
+        raise HTTPException(status_code=409, detail="请先确认旅行偏好")
     return research_prefetch.dispatch(req.session_id, requirement)
+
+
+@router.get("/api/guides/xhs")
+def indexed_xhs_guides(session_id: str) -> Dict[str, Any]:
+    """Expose cited public Xiaohongshu notes after preference confirmation."""
+    snapshot = get_compiled_graph().get_state(_config_for(session_id))
+    requirement = (snapshot.values or {}).get("travel_requirement", {}) if snapshot else {}
+    if not requirement.get("confirmed"):
+        raise HTTPException(status_code=409, detail="请先确认旅行偏好")
+    from travel_agent.tools.web_guides import search_indexed_xhs
+
+    notes = search_indexed_xhs(
+        requirement.get("destination") or "",
+        list(requirement.get("interests") or []) + list(requirement.get("experience_preferences") or []),
+        limit=5,
+    )
+    return {"mode": "public_index", "notes": notes}
+
+
+def _confirmed_xhs_query(session_id: str) -> str:
+    snapshot = get_compiled_graph().get_state(_config_for(session_id))
+    requirement = (snapshot.values or {}).get("travel_requirement", {}) if snapshot else {}
+    if not requirement.get("confirmed"):
+        raise HTTPException(status_code=409, detail="请先确认旅行偏好")
+    destination = str(requirement.get("destination") or "").strip()
+    if not destination:
+        raise HTTPException(status_code=409, detail="目的地未确定")
+    from travel_agent.tools.web_guides import social_query
+    return social_query(destination, list(requirement.get("interests") or []) + list(requirement.get("experience_preferences") or []))
+
+
+@router.get("/api/xhs/status")
+def xhs_direct_status(session_id: str) -> Dict[str, Any]:
+    from travel_agent.tools import xhs_direct
+
+    return xhs_direct.status(session_id, _confirmed_xhs_query(session_id))
+
+
+@router.post("/api/xhs/start")
+def xhs_direct_start(req: XhsActionRequest) -> Dict[str, Any]:
+    from travel_agent.tools import xhs_direct
+
+    query = _confirmed_xhs_query(req.session_id)
+    if not req.phone or not req.phone.isdigit() or len(req.phone) != 11:
+        raise HTTPException(status_code=422, detail="请输入 11 位手机号")
+    return xhs_direct.start(req.session_id, query, req.phone)
+
+
+@router.post("/api/xhs/verify")
+def xhs_direct_verify(req: XhsActionRequest) -> Dict[str, Any]:
+    from travel_agent.tools import xhs_direct
+
+    query = _confirmed_xhs_query(req.session_id)
+    if not req.code or not req.code.isdigit() or len(req.code) != 6:
+        raise HTTPException(status_code=422, detail="请输入 6 位验证码")
+    return xhs_direct.verify(req.session_id, query, req.code)
+
+
+@router.post("/api/xhs/search")
+def xhs_direct_search(req: XhsActionRequest) -> Dict[str, Any]:
+    from travel_agent.tools import xhs_direct
+
+    return xhs_direct.search(req.session_id, _confirmed_xhs_query(req.session_id))
+
+
+@router.post("/api/xhs/skip")
+def xhs_direct_skip(req: XhsActionRequest) -> Dict[str, Any]:
+    from travel_agent.tools import xhs_direct
+
+    _confirmed_xhs_query(req.session_id)
+    return xhs_direct.skip(req.session_id)
 
 
 @router.get("/api/research/prefetch/status")

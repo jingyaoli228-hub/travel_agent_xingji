@@ -173,6 +173,18 @@ def _nominatim_search(query: str, region: Optional[str], place_type: Optional[st
     return results or [{"success": False, "error": f"高德不覆盖「{region or query}」，OpenStreetMap 也未返回候选。"}]
 
 
+def dining_fields(poi):
+    business = poi.get("business") or {}
+    tags = str(business.get("tag") or "").replace("，", ",").split(",")
+    generic = {"特色菜", "双人餐", "特色小吃", "小吃街", "套餐", "大排档"}
+    dishes = list(dict.fromkeys(t.strip() for t in tags if 2 < len(t.strip()) <= 16 and t.strip() not in generic))
+    photos = [p["url"].replace("http://", "https://", 1) for p in poi.get("photos") or []
+              if isinstance(p, dict) and str(p.get("url")).startswith(("https://", "http://"))]
+    return {"dining_source": "高德地图", "cuisine": business.get("keytag") or business.get("rectag") or "",
+            "dish_tags": " · ".join(dishes[:5]), "photos": photos[:3],
+            "opening_hours": business.get("opentime_week") or business.get("opentime_today") or ""}
+
+
 @tool
 @log_call("tool", "amap_places.search_places")
 def search_places(query: str, location: Optional[str] = None, place_type: Optional[str] = None,
@@ -218,6 +230,8 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
             city_code=str(poi.get("citycode") or "") or None,
         ).model_dump())
         results[-1]["amap_category"] = str(poi.get("type") or "")
+        if place_type == "restaurant":
+            results[-1].update(dining_fields(poi))
     return results
 
 

@@ -74,7 +74,7 @@ class WorkspaceService:
                 return matches
 
             try:
-                rows = self._cache.get_or_set(f"discover:{kind}:{city}:{term}", self.POI_SEARCH_TTL, load_matches)
+                rows = self._cache.get_or_set(f"discover-v2:{kind}:{city}:{term}", self.POI_SEARCH_TTL, load_matches)
             except PlaceRejected:
                 if report_failure:
                     raise
@@ -96,7 +96,9 @@ class WorkspaceService:
                     if tier == "upscale" and not any(brand.casefold() in name.casefold() for brand in self.UPSCALE_HOTELS):
                         continue
                 seen.add(place_id)
-                candidates.append({**row, "price_verified": False, "price_note": "实时房价待核实"})
+                candidates.append(row if kind == "restaurant" else {**row, "price_verified": False, "price_note": "实时房价待核实"})
+        if kind == "restaurant":
+            return sorted(candidates, key=lambda row: -float(row.get("rating") or 0))[:12]
         return sorted(candidates, key=lambda row: (
             not any(b in str(row.get("name") or "") for b in ("JW万豪酒店", "丽思卡尔顿", "四季酒店", "法云安缦", "柏悦酒店")),
             "万枫" in str(row.get("name") or "") or "行政公寓" in str(row.get("name") or ""),
