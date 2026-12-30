@@ -229,13 +229,16 @@ def indexed_xhs_guides(session_id: str) -> Dict[str, Any]:
     requirement = (snapshot.values or {}).get("travel_requirement", {}) if snapshot else {}
     if not requirement.get("confirmed"):
         raise HTTPException(status_code=409, detail="请先确认旅行偏好")
-    from travel_agent.tools.web_guides import search_indexed_xhs
+    from travel_agent.tools.web_guides import IndexUnavailable, search_indexed_xhs
 
-    notes = search_indexed_xhs(
-        requirement.get("destination") or "",
-        list(requirement.get("interests") or []) + list(requirement.get("experience_preferences") or []),
-        limit=5,
-    )
+    try:
+        notes = search_indexed_xhs(
+            requirement.get("destination") or "",
+            list(requirement.get("interests") or []) + list(requirement.get("experience_preferences") or []),
+            limit=5,
+        )
+    except IndexUnavailable as exc:
+        raise HTTPException(503, detail="公开索引暂不可用，请稍后重试") from exc
     return {"mode": "public_index", "notes": notes}
 
 
