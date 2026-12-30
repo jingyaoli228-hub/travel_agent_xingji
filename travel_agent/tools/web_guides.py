@@ -14,6 +14,10 @@ import re
 import requests
 
 
+class IndexUnavailable(requests.RequestException):
+    """The provider cannot currently serve indexed results."""
+
+
 def _exa_search(query: str, limit: int) -> list[dict]:
     response = requests.post(
         "https://mcp.exa.ai/mcp",
@@ -27,6 +31,9 @@ def _exa_search(query: str, limit: int) -> list[dict]:
     # Exa returns one SSE event whose JSON contains several result sections.
     # splitlines() loses the payload when snippets contain literal newlines.
     payload = json.loads(body.split("data: ", 1)[1] if "data: " in body else body)
+    result = payload.get("result") or {}
+    if payload.get("error") or result.get("isError") or (result.get("_meta") or {}).get("ai.exa/rateLimited"):
+        raise IndexUnavailable("公开搜索服务受限")
     rows = []
     for block in (payload.get("result") or {}).get("content", []):
         content = block.get("text", "")
@@ -64,10 +71,18 @@ def search_indexed_xhs(destination: str, keywords: list[str] | None = None, limi
     queries = [f"site:xiaohongshu.com {city} {discovery_terms(keywords)} 旅行攻略 景点",
                f"site:xiaohongshu.com {city} citywalk 路线 游玩"]
     found: dict[str, dict] = {}
+    failures = 0
     for query in queries:
         try:
             rows = _exa_search(query, 12)
+        except IndexUnavailable:
+            if not found:
+                raise
+            break
         except (requests.RequestException, ValueError, KeyError):
+            failures += 1
+            if failures == len(queries):
+                raise IndexUnavailable("公开搜索服务暂不可用")
             continue
         for row in rows:
             parsed = urlsplit(row["url"])
