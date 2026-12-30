@@ -487,6 +487,8 @@ class WorkspaceService:
             item = next((row for row in day.items if row.item_id == item_id), None)
             if item is None:
                 raise PlaceRejected("ITEM_NOT_FOUND")
+            if item.source=="transport" and not locked:
+                raise PlaceRejected("请通过站点选择按钮更换机场或火车站")
             if item.user_locked == locked:
                 return {"status": "SUCCESS", "plan_version": state.plan_version, "idempotent": True}
             self._append_history(state, f"已{'锁定' if locked else '解锁'}「{item.name or item.location}」", [{
@@ -535,6 +537,9 @@ class WorkspaceService:
             if not state.history:
                 raise PlaceRejected("NO_REVERSIBLE_CHANGE")
             previous = state.history.pop()
+            if "previous_hotels" in previous:
+                state.selected_hotels_by_city = {k:HotelCandidate(**h) for k,h in previous["previous_hotels"].items()}
+                state.hotel_selection_status = previous["previous_status"]
             state.days = [DayPlan(**day) for day in previous.get("days") or []]
             state.route_segments_by_day.clear()
             state.pending_patches.clear()
@@ -656,6 +661,12 @@ class WorkspaceService:
                 candidate = HotelCandidate(place_id=place_id, name=details["name"], address=details.get("address") or "",
                     latitude=details["latitude"], longitude=details["longitude"], city=city, rating=details.get("rating"),
                     estimated_price=None, price_source=None, room_rules_verified=False)
+            if not any(d.city==city for d in state.days):
+                raise PlaceRejected("该城市不在当前行程")
+            self._append_history(state,f"选择酒店 · {candidate.name}",[])
+            state.history[-1]["previous_hotels"] = {key:h.model_dump() for key,h in state.selected_hotels_by_city.items()}
+            state.history[-1]["previous_status"] = state.hotel_selection_status
+            state.pending_patches.clear()
             state.selected_hotels_by_city[city] = candidate
             self._lock_hotel_nodes(state, city, candidate)
             state.route_segments_by_day.clear()
@@ -715,7 +726,7 @@ class WorkspaceService:
             result.append({**row,"before_km":round(distances[0],1) if points[0] else None,
                            "after_km":round(distances[1],1) if points[1] else None,
                            "detour_km":round(detour,1) if all(points) else None,"score":score})
-        return {"results":sorted(result,key=lambda r:r["score"])[:15],
+        return {"results":sorted(result,key=lambda r:r["score"]),
                 "anchors":[(i.name or i.location) if i else "" for i in anchors]}
 
     def select_restaurant(self, trip_id: str, city: str, place_id: str, meal: str, version: int, request_id: str, day_id=None, item_id=None) -> WorkspaceState:
@@ -769,7 +780,7 @@ class WorkspaceService:
             item.source = "user_added"
             item.reason = "用户确认的餐厅，价格和营业时间以到店为准"
             state.route_segments_by_day[day.day_id or f"day_{day.day_number}"] = self._reschedule_day(day)
-            if day.departure_cutoff and any((self._hhmm(i.time) or 0)+i.duration_minutes > self._hhmm(day.departure_cutoff) for i in day.items):
+            if day.departure_cutoff and any((self._hhmm(i.time) or 0)+i.duration_minutes > self._hhmm(day.departure_cutoff) for i in day.items if i.activity!="departure"):
                 raise PlaceRejected("用餐后会占用返程预留时间，请选择更近的餐厅")
             state.pending_patches.clear()
             state.plan_version += 1
@@ -830,6 +841,50 @@ class WorkspaceService:
         return [(r.from_item_id,r.to_item_id) for r in rows] == [
             (a.item_id,b.item_id) for a,b in cls.route_pairs(day)]
 
+    def select_terminal(self,trip_id,req,leg,place_id,version,request_id):
+        mode = req.get(leg+"_mode")
+        t = req.get(leg+"_time")
+        if leg not in ("arrival","departure") or mode not in ("飞机","火车") or not t:
+            raise PlaceRejected("请先确认票面交通方式和时间")
+        details = self.place_details(place_id)
+        kind = "airport" if mode=="飞机" else "railway"
+        if kind not in (details.get("types") or []) or any(details.get(k) is None for k in ("latitude","longitude")):
+            raise PlaceRejected("请重新选择匹配的机场或火车站")
+        with self._lock:
+            current = self.get(trip_id)
+            if request_id in current.applied_request_ids:
+                return current
+            state = self._require_version(trip_id,version)
+            arrival = leg=="arrival"
+            day = state.days[0 if arrival else -1]
+            self._append_history(state,"选择站点 · "+details["name"],[])
+            day.items = [i for i in day.items if i.activity!=leg]
+            if arrival and day.items and day.items[0].source=="hotel_selection":
+                day.items.pop(0)
+            if not arrival:
+                day.items = [i for i in day.items if i.activity!="return_to_hotel"]
+                if len(day.items)>1 and day.items[-1].source=="hotel_selection":
+                    day.items.pop()
+                day.accommodation = None
+                day.departure_cutoff = self._format_minutes(max(0,self._hhmm(t)-(180 if mode=="飞机" else 90)))
+            minutes = (60 if mode=="飞机" else 30) if arrival else (120 if mode=="飞机" else 45)
+            clock = self._hhmm(t) if arrival else self._hhmm(t)-minutes
+            if clock<0:
+                raise PlaceRejected("请将前一晚纳入行程，预留跨日到站时间")
+            address = details.get("address") or details["name"]
+            reason = (f"{mode}到达 · 预留{minutes}分钟出站" if arrival else
+                      f"{mode} · {t}{'起飞' if mode=='飞机' else '发车'} · 提前{minutes}分钟到达")
+            day.items.insert(0 if arrival else len(day.items), ItineraryItem(activity=leg,source="transport",
+                user_locked=True,place_id=place_id,latitude=details["latitude"],longitude=details["longitude"],
+                city=day.city,time=self._format_minutes(clock),duration_minutes=minutes,name=details["name"],
+                location=address,place_details_status="VERIFIED",reason=reason+" · "+address))
+            state.route_segments_by_day[day.day_id]=self._reschedule_day(day)
+            state.pending_patches.clear()
+            state.plan_version+=1
+            state.applied_request_ids.append(request_id)
+            self._save(state,version)
+            return state
+
     def ensure_arrival(self, trip_id, requirement):
         with self._lock:
             state = self.get(trip_id)
@@ -856,7 +911,8 @@ class WorkspaceService:
         return [self._route_items(left, right) for left, right in self.route_pairs(day)]
 
     def _route_items(self, left: ItineraryItem, right: ItineraryItem) -> RouteSegment:
-        mode = "TRANSIT" if left.activity == "arrival" else self._mode(right.transport)
+        mode = ("DRIVE" if right.activity=="departure" or (left.activity=="arrival" and left.source=="transport")
+                else "TRANSIT" if left.activity=="arrival" else self._mode(right.transport))
         if self._unresolved_location(left) or self._unresolved_location(right):
             return RouteSegment(segment_id=f"seg_{uuid4().hex[:10]}", from_item_id=left.item_id, to_item_id=right.item_id,
                 travel_mode=mode, duration_minutes=0, status="FALLBACK", warning="住宿或餐食地点待确认，无法核实该段路线")
@@ -965,7 +1021,9 @@ class WorkspaceService:
         routes = self._routes_for_day(day)
         if not day.items:
             return routes
-        cursor = self._hhmm(day.items[0].time) or 9 * 60
+        cursor = self._hhmm(day.items[0].time)
+        if cursor is None:
+            cursor = 9 * 60
         day.items[0].time = self._format_minutes(cursor)
         mode_labels = {"WALK": "步行", "TRANSIT": "公共交通", "DRIVE": "驾车", "BICYCLE": "骑行", "FERRY": "轮渡", "FLIGHT": "飞机"}
         arrivals = {r.to_item_id:r for r in routes}
@@ -979,6 +1037,11 @@ class WorkspaceService:
                 item.transport = None
                 continue
             cursor = (self._hhmm(previous.time) or cursor) + previous.duration_minutes + round(route.duration_minutes)
+            if item.activity=="departure":
+                if route.status=="REAL_ROUTE" and cursor > self._hhmm(item.time):
+                    raise PlaceRejected("到站时间冲突，请缩短前面的安排或选择更近的地点")
+                item.transport_duration_minutes = round(route.duration_minutes)
+                continue
             if item.activity in ("lunch","dinner","attraction"):
                 cursor = max(cursor, self._hhmm(item.time) or 0)
             item.time = self._format_minutes(cursor)
@@ -998,7 +1061,7 @@ class WorkspaceService:
             day.items = [item for item in day.items if item.source != "hotel_selection" and not
                          (item.activity == "return_to_hotel" and WorkspaceService._unresolved_location(item))]
             for item in day.items:
-                if item.activity == "breakfast" and WorkspaceService._unresolved_location(item):
+                if item.activity == "breakfast" and (WorkspaceService._unresolved_location(item) or item.place_details_status=="ANCHOR_ONLY"):
                     item.location = hotel.name
                     item.name = "酒店周边早餐（餐厅待选）"
                     item.place_id = hotel.place_id

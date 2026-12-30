@@ -43,6 +43,15 @@ OPTIONAL_FIELDS = [
 ]
 
 
+class TravelTerminal(BaseModel):
+    place_id: str
+    name: str
+    address: str
+    latitude: float
+    longitude: float
+    mode: str
+
+
 class TravelRequirement(BaseModel):
     """Structured travel requirement extracted from the conversation."""
 
@@ -76,6 +85,8 @@ class TravelRequirement(BaseModel):
     wake_up_time: Optional[str] = Field(default=None, description="起床时间 HH:MM")
     arrival_time: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
     departure_time: Optional[str] = Field(default=None, pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")
+    arrival_terminal: Optional[TravelTerminal] = None
+    departure_terminal: Optional[TravelTerminal] = None
     arrival_mode: Optional[str] = None
     departure_mode: Optional[str] = None
     latest_return_time: Optional[str] = Field(default=None, description="最晚返回酒店时间 HH:MM")

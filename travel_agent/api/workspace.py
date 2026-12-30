@@ -13,7 +13,7 @@ from pydantic import BaseModel
 
 from travel_agent.graph.workflow import get_compiled_graph
 from travel_agent.schemas.workspace import (
-    ApplyPatchRequest, DeleteItemRequest, HotelSelectionRequest, InsertPoiRequest,
+    ApplyPatchRequest, DeleteItemRequest, HotelSelectionRequest, InsertPoiRequest, VersionedMutation,
     ItemLockRequest, ReorderDayRequest, RestaurantSelectionRequest, UseRecommendedHotelsRequest,
 )
 from travel_agent.workspace.service import PlanVersionConflict, PlaceRejected, WorkspaceNotFound, workspace_service
@@ -137,7 +137,16 @@ def _sync_workspace_itinerary(trip_id: str, summary_override: Optional[str] = No
             # storage is unavailable; the graph state below still carries edits.
             pass
         last_user_edits = [*values.get("last_user_edits", []), edit_context][-20:]
+        requirement = dict(values.get("travel_requirement") or {})
+        for field in ("arrival","departure"):
+            stop = next((i for day in workspace_state.days for i in day.items if i.activity==field and i.source=="transport"),None)
+            if stop and requirement.get(field+"_mode") in ("飞机","火车"):
+                requirement[field+"_terminal"] = dict(place_id=stop.place_id,name=stop.name,address=stop.location,
+                    latitude=stop.latitude,longitude=stop.longitude,mode=requirement[field+"_mode"])
+            elif not stop:
+                requirement.pop(field+"_terminal",None)
         graph.update_state(config, {
+            "travel_requirement":requirement,
             "itinerary": {"days": [day.model_dump() for day in workspace_state.days]},
             "last_user_edits": last_user_edits,
         })
@@ -387,8 +396,6 @@ def get_trip_overview(trip_id: str, background_tasks: BackgroundTasks) -> dict[s
     snapshot = graph.get_state({"configurable": {"thread_id": trip_id}})
     values = snapshot.values if snapshot else {}
     requirement = values.get("travel_requirement") or {}
-    if state.days and requirement.get("arrival_mode") == "飞机" and requirement.get("arrival_time"):
-        state = workspace_service.ensure_arrival(trip_id, requirement)
     route_segments_by_day = {d.day_id: [segment.model_dump() for segment in state.route_segments_by_day[d.day_id]]
         for d in state.days if d.day_id in state.route_segments_by_day and
         workspace_service.routes_match(d,state.route_segments_by_day[d.day_id])}
@@ -450,6 +457,8 @@ def get_trip_overview(trip_id: str, background_tasks: BackgroundTasks) -> dict[s
         "days": [day.model_dump(mode="json") for day in state.days],
         "route_segments_by_day": route_segments_by_day,
         "routes_pending": routes_pending,
+        "ticket_legs": {f:{"mode":requirement[f+"_mode"],"time":requirement[f+"_time"]}
+                       for f in ("arrival","departure") if requirement.get(f+"_mode") in ("飞机","火车") and requirement.get(f+"_time")},
         "alerts": alerts,
         "edit_trip_id": trip_id,
         "conversation_history": (values.get("conversation_history") or [])[values["edit_history_start"]:]
@@ -480,6 +489,36 @@ def get_day(trip_id: str, day_id: str) -> dict[str, Any]:
 def autocomplete(q: str, city: str, latitude: Optional[float] = None, longitude: Optional[float] = None,
                  radius_meters: int = Query(20000, ge=100, le=50000)) -> dict[str, Any]:
     return {"results": workspace_service.autocomplete(q, city, latitude, longitude, radius_meters), "location_bias": city}
+
+
+class TerminalSelection(VersionedMutation):
+    leg: str
+    place_id: str
+
+
+@router.post("/trips/{trip_id}/terminals")
+def select_terminal(trip_id: str, request: TerminalSelection):
+    _ensure_workspace(trip_id)
+    requirement = _snapshot_values(trip_id).get("travel_requirement") or {}
+    try:
+        state = workspace_service.select_terminal(trip_id,requirement,request.leg,request.place_id,
+                                                  request.current_plan_version,request.request_id)
+        _sync_workspace_itinerary(trip_id)
+        return state.model_dump()
+    except Exception as exc:
+        raise _translate_error(exc)
+
+
+@router.get("/places/terminals")
+def terminals(city: str, mode: str, keyword: str = ""):
+    kind = {"飞机":"airport","火车":"railway"}.get(mode)
+    if not kind or not city.strip():
+        raise HTTPException(422,detail="请先选择城市和交通方式")
+    query = keyword.strip() or ("机场" if kind=="airport" else "火车站")
+    rows = workspace_service.place_search_provider(query=query,location=city.strip(),place_type=kind,limit=25)
+    if rows and rows[0].get("success") is False:
+        raise HTTPException(503,detail="站点查询失败，请稍后重试")
+    return {"results":[r for r in rows if r.get("place_id") and r.get("location") and kind in r.get("types",[])]}
 
 
 @router.get("/places/stays-dining")

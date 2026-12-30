@@ -108,14 +108,46 @@ Page({
   choosePrompt(event) { this.setData({ prompt: event.currentTarget.dataset.text }) },
   onMustInput(event) { this.setData({ mustGo: event.detail.value }) },
   onAvoidInput(event) { this.setData({ avoid: event.detail.value }) },
-  onCityInput(event) { this.setData({ cityInput: event.detail.value }) },
+  onCityInput(event) {
+    this.setData({ cityInput:event.detail.value, legs:this.data.legs.map(l => ({...l, station:null, stations:[], stationError:'', stationBusy:false})) })
+  },
   changeLeg(event) {
     const {index, field} = event.currentTarget.dataset
     const legs = this.data.legs.map((leg, i) => {
       if (i !== Number(index)) return leg
-      return field === 'mode' ? {...leg, mode:Number(event.detail.value), time:''} : {...leg, time:event.detail.value}
+      return field === 'mode' ? {label:leg.label, mode:Number(event.detail.value), time:'', station:null, stations:[], keyword:''} : {...leg, time:event.detail.value}
     })
     this.setData({legs})
+    if (field === 'mode' && [1,2].includes(legs[index].mode) && api.terminals) return this.findStations(event)
+  },
+  legPatch(index, patch) {
+    this.setData({legs:this.data.legs.map((leg,n) => n===Number(index) ? {...leg,...patch} : leg)})
+  },
+  stationInput(event) {
+    const index = event.currentTarget.dataset.index
+    this.legPatch(index,{keyword:event.detail.value, station:null, stations:[],stationBusy:false,request:null})
+  },
+  async findStations(event) {
+    const index = event.currentTarget.dataset.index
+    const leg = this.data.legs[index]
+    const city = this.data.cityInput.trim()
+    if (!city) return this.legPatch(index,{stationError:'请先填写目的地'})
+    const request = (this._stationSeq || 0) + 1
+    this._stationSeq = request
+    this.legPatch(index,{stationBusy:true,stationError:'',station:null,stations:[],request})
+    try {
+      const result = await api.terminals(city.includes("贵阳") && city.includes("凯里") ? "贵州" : city,this.data.travelModes[leg.mode],leg.keyword)
+      if (this.data.legs[index].request!==request || city!==this.data.cityInput.trim()) return
+      const stations = result.results || []
+      this.legPatch(index,{stations,stationBusy:false,stationError:stations.length ? '' : '没有匹配的站点，请输入全名重试'})
+    } catch (err) {
+      if (this.data.legs[index].request===request) this.legPatch(index,{stationBusy:false,stationError:'查询失败，请重新搜索'})
+    }
+  },
+  chooseStation(event) {
+    const {index,row} = event.currentTarget.dataset
+    const station = this.data.legs[index].stations[row]
+    this.legPatch(index,{station,stations:[],keyword:'',stationError:''})
   },
   onDaysInput(event) { this.setData({ daysInput: event.detail.value }) },
   onTravelersInput(event) { this.setData({ travelersInput: event.detail.value }) },
@@ -449,7 +481,7 @@ Page({
     this._tripId = tripId
     this._existingDraft = false
     this._placesApplied = false
-    this.setData({ existingDraft: false, requirement: {}, cityInput: '', candidates: [], selectedPlaces: [], excludedPlaces: [],
+    this.setData({ existingDraft: false, requirement: {}, legs:[{label:'首日到达',mode:0,time:''},{label:'末日离开',mode:0,time:''}], cityInput: '', candidates: [], selectedPlaces: [], excludedPlaces: [],
       hotelAlternatives: [], restaurantAlternatives: { lunch: [], dinner: [] }, alternativeIds: {}, hotelSkipped: false,
       placeCity: '', hotelKeyword: '', restaurantKeyword: '本地菜', restaurantNotes: '', planningError: '', resumeError: '' })
     this.setData({ busy: true, pendingTripId: '' })
@@ -522,8 +554,18 @@ Page({
       wx.showToast({title:'请填写时间或选暂不确定',icon:'none'})
       return
     }
-    if (days === 1 && arrival.time && departure.time && arrival.time >= departure.time) {
-      wx.showToast({title:'离开时间须晚于到达',icon:'none'})
+    const missing = this.data.legs.find(leg => [1,2].includes(leg.mode) && !leg.station)
+    if (missing) {
+      wx.showToast({title:'请选择'+missing.label+(missing.mode===1?'机场':'火车站'),icon:'none'})
+      return
+    }
+    const minutes = t => Number(t.slice(0,2))*60+Number(t.slice(3))
+    if ([1,2].includes(departure.mode) && minutes(departure.time)<(departure.mode===1?120:45)) {
+      wx.showToast({title:'请将前一晚纳入返程安排',icon:'none'})
+      return
+    }
+    if (days === 1 && arrival.time && departure.time && minutes(arrival.time)+([0,60,30,0][arrival.mode]) >= minutes(departure.time)-([0,120,45,0][departure.mode])) {
+      wx.showToast({title:'请留足出站和返程时间',icon:'none'})
       return
     }
     if (!styles.includes('博物馆') && /博物馆|博物院|museum/i.test(this.data.mustGo)) {
@@ -537,6 +579,7 @@ Page({
     const details = [
       `目的地：${city}`, `天数：${days}天`, `人数：${travelers}人`,
       ...this.data.legs.map(leg => leg.label + '：' + this.data.travelModes[leg.mode] + leg.time),
+      ...this.data.legs.filter(leg => leg.station).map(leg => leg.label + '站点：' + leg.station.place_id + '（' + leg.station.name + '）'),
       `住宿预算档：${({budget:'经济',mid:'舒适',upscale:'豪华',luxury:'顶奢'})[this.data.budgetTier]}`,
       interests.length ? `兴趣：${interests.join('、')}` : '', `节奏：${pace}`, `作息：${wake}；起床时间：${wakeOption.time}`,
       this.data.mustGo.trim() ? `必去：${this.data.mustGo.trim()}` : '必去：无',

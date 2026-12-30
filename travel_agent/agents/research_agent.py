@@ -752,6 +752,9 @@ class ResearchOrchestratorAgent:
         return hotels
 
     def _transport_worker(self, req: TravelRequirement) -> List[TransportOption]:
+        if req.arrival_mode or req.departure_mode:
+            # Actual station-to-stop transfers are resolved once the stops are known.
+            return []
         origin, destination = f"{req.destination}机场", f"{req.destination}市中心"
         route = get_tool_manager().call(
             calculate_route,
@@ -820,6 +823,8 @@ class ResearchOrchestratorAgent:
         ], "小红书实时搜索暂不可用；当前结果来自公开搜索索引")
 
     def _flight_worker(self, req: TravelRequirement) -> List[FlightOption]:
+        if req.arrival_mode or req.departure_mode:
+            return []
         base_price = 2200.0
         return [
             FlightOption(airline="(预估-暂无航班API)", flight_number="N/A", departure_city=req.departure_city or "出发地",

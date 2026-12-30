@@ -259,10 +259,39 @@ Page({
       items.find(item => item.item_id === route.from_item_id), items.find(item => item.item_id === route.to_item_id)) &&
       !String(route.warning || '').includes('同一地点，无需交通')).length
     const summary = `${items.length} 站 · 已核实交通 ${minutesLabel(transportMinutes)}${unverified ? ` · ${unverified} 段路线待核实` : ''}${walking ? ` · 步行 ${(walking / 1000).toFixed(1)}km` : ''}`
+    const hotel = items.find(i => i.activity==='hotel' && i.place_id)
+    const end = items.find(i => i.activity==='departure')
+    let exitSummary = null
+    if (end) {
+      const route = routes.find(r => r.to_item_id===end.item_id)
+      const from = route && items.find(i => i.item_id===route.from_item_id)
+      const ok = validRoute(route,from,end)
+      const [h,m] = end.time.split(':').map(Number)
+      const latest = ok ? h*60+m-Math.ceil(route.duration_minutes) : null
+      const format = n => String(Math.floor(n/60)).padStart(2,'0')+':'+String(n%60).padStart(2,'0')
+      const prior = items[items.indexOf(end)-1]
+      const finish = prior && prior.time ? Number(prior.time.slice(0,2))*60+Number(prior.time.slice(3))+prior.duration_minutes : 0
+      exitSummary = {
+        title:(from ? cleanName(from)+' → ' : '')+end.name,
+        info:ok ? ((MODE[route.travel_mode] || MODE.DRIVE).label+'约 '+minutesLabel(route.duration_minutes)
+          +' · '+(latest<0?'需前一天出发':'最晚 '+format(latest)+' 出发')) :
+          (from ? '交通路线待核实，请提前确认' : '请先确定出发地点'),
+        target:end.time+' 前到达 · '+end.reason,
+        warning:ok && finish>latest ? '当前安排可能赶不上，请提前结束上一项。' : end.conflict_reason || ''
+      }
+    }
     this._markerToItem = markerToItem
     this._offlineGeometry = { markers, polyline }
     this.setData({
-      currentDay: index, dayEntries: entries, daySummary: summary,
+      currentDay: index, dayEntries: entries, daySummary: summary, exitSummary,
+      hotelName:hotel ? hotel.name : '',
+      ticketButtons:['arrival','departure'].filter(key => (this._overview.ticket_legs || {})[key] &&
+        (key==='arrival' ? index===0 : index===this.data.days.length-1)).map(key=>{
+          const ticket = this._overview.ticket_legs[key]
+          const node = items.find(i=>i.activity===key && i.source==='transport')
+          return {key,mode:ticket.mode, name:node ? node.name : '', label:(key==='arrival'?'到达':'离开')+(ticket.mode==='飞机'?'机场':'火车站')}
+        }),
+      hotelEnabled: !!day.city && (!day.departure_cutoff || index>0) && !(end && index===0),
       markers, polyline, includePoints: mapPoints, latitude: center.latitude, longitude: center.longitude,
       focusItem: null, qualityOpen: false, scale: 11
     }, () => { if (this.data.offline || this.data.readOnly) setTimeout(() => this.drawOfflineRoute(), 30) })
@@ -271,6 +300,31 @@ Page({
   onDay(event) { this.setData({conversationOpen:false}); this.renderDay(Number(event.detail.index)) },
   onLevel(event) { this.setData({ level: event.detail.level }) },
   onMarker(event) { this.focusById(this._markerToItem && this._markerToItem[event.detail.markerId]) },
+  openTerminal(event) {
+    if (this.data.readOnly || this.data.offline) return
+    const ticket = this.data.ticketButtons[event.currentTarget.dataset.index]
+    const day = this.data.days[this.data.currentDay]
+    this.setData({mealPicker:{leg:ticket.key,mode:ticket.mode,dayId:day.dayId,city:day.raw.city,
+      version:this.data.planVersion,title:ticket.label,current:ticket.name || '待选',keyword:'',rows:[]}})
+    return this.searchMeal()
+  },
+  openHotel() {
+    if (this.data.readOnly || this.data.offline || this.data.sorting) return
+    const day = this.data.days[this.data.currentDay]
+    this.setData({mealPicker:{hotel:true, dayId:day.dayId, city:day.raw.city, version:this.data.planVersion,
+      title:day.raw.city+' · 选择酒店',current:this.data.hotelName || '待定', keyword:'', rows:[]}})
+    return this.searchMeal()
+  },
+  sortRestaurants(rows, key) {
+    return [...rows].sort((a,b) => (a[key] == null ? Infinity : a[key]) - (b[key] == null ? Infinity : b[key])
+      || (Number(b.rating)||0) - (Number(a.rating)||0))
+  },
+  switchDistance(e) {
+    const picker = this.data.mealPicker
+    const key = e.currentTarget.dataset.key
+    if (!picker || picker.busy || picker.saving || !picker.rows.some(r=>r[key]!=null)) return
+    this.setData({'mealPicker.sort':key,'mealPicker.rows':this.sortRestaurants(picker.rows,key)})
+  },
   openMeal(event) {
     if (this.data.readOnly || this.data.offline || this.data.sorting) return
     const day = this.data.days[this.data.currentDay]
@@ -294,16 +348,21 @@ Page({
     const seq = this._mealSeq = (this._mealSeq || 0) + 1
     this.setData({ 'mealPicker.busy': true, 'mealPicker.error': '', 'mealPicker.rows': [] })
     try {
-      const result = await api.mealOptions(this.data.tripId, picker.dayId, picker.itemId, picker.keyword.trim())
+      const result = picker.leg ? await api.terminals(picker.city,picker.mode,picker.keyword.trim()) : picker.hotel ? await api.discoverStaysDining(picker.city,'hotel','mid',picker.keyword.trim())
+        : await api.mealOptions(this.data.tripId, picker.dayId, picker.itemId, picker.keyword.trim())
       if (seq !== this._mealSeq) return
       const rows = (result.results || []).map(row => Object.assign({},row,{ distance: [
         row.before_km != null ? '距上一站 '+row.before_km+' km' : '',
         row.after_km != null ? '距下一站 '+row.after_km+' km' : '',
         row.detour_km != null ? '多走约 '+row.detour_km+' km' : ''
       ].filter(Boolean).join(' · ') }))
-      this.setData({ 'mealPicker.rows': rows, 'mealPicker.busy': false,
+      const hasBefore = rows.some(r => r.before_km!=null)
+      const hasAfter = rows.some(r => r.after_km!=null)
+      const sort = hasAfter && (picker.sort==='after_km' || !hasBefore) ? 'after_km' : 'before_km'
+      this.setData({ 'mealPicker.rows': picker.hotel || picker.leg ? rows : this.sortRestaurants(rows,sort), 'mealPicker.busy': false,
+        'mealPicker.sort':sort, 'mealPicker.hasBefore':hasBefore, 'mealPicker.hasAfter':hasAfter,
         'mealPicker.context': (result.anchors || []).filter(Boolean).join(' → '),
-        'mealPicker.error': rows.length ? '' : '没有找到匹配餐厅，试试店名或菜系。' })
+        'mealPicker.error': rows.length ? '' : picker.leg ? '未找到站点，请核对票面名称' : picker.hotel ? '没有找到酒店，请换一个名称。' : '没有找到匹配餐厅，试试店名或菜系。' })
     } catch (err) {
       if (seq === this._mealSeq) this.setData({ 'mealPicker.busy': false, 'mealPicker.error': err.message || '搜索失败，请重试' })
     }
@@ -315,9 +374,12 @@ Page({
     if (!row) return
     this.setData({ 'mealPicker.saving': true, 'mealPicker.error': '' })
     try {
-      const state = await api.selectRestaurant(this.data.tripId, picker.city, row.place_id, picker.type, picker.version, picker.dayId, picker.itemId)
+      const state = picker.leg ? await api.selectTerminal(this.data.tripId,picker.leg,row.place_id,picker.version) : picker.hotel ? await api.selectHotel(this.data.tripId,picker.city,row.place_id,picker.version)
+        : await api.selectRestaurant(this.data.tripId, picker.city, row.place_id, picker.type, picker.version, picker.dayId, picker.itemId)
       const savedDay = (state.days || []).find(d => d.day_id === picker.dayId)
-      if (!savedDay || !savedDay.items.some(i => i.item_id === picker.itemId && i.place_id === row.place_id)) throw new Error('未确认餐位变更，请刷新后核对')
+      if (picker.hotel && (!savedDay || !savedDay.items.some(i => i.activity==='hotel' && i.place_id===row.place_id))) throw new Error('未确认酒店变更，请刷新后核对')
+      if (picker.leg && (!savedDay || !savedDay.items.some(i=>i.activity===picker.leg && i.place_id===row.place_id))) throw new Error('站点未更新，请刷新')
+      if (!picker.leg && !picker.hotel && (!savedDay || !savedDay.items.some(i => i.item_id === picker.itemId && i.place_id === row.place_id))) throw new Error('未确认餐位变更，请刷新后核对')
       const overview = Object.assign({},this._overview,{ days: state.days, plan_version: state.plan_version, route_segments_by_day: state.route_segments_by_day })
       this.setData({ mealPicker: null })
       this.applyOverview(overview, false)
@@ -328,7 +390,7 @@ Page({
       if (err.statusCode === 409) {
         this.setData({ mealPicker: null })
         await this.loadOverview({silent:true})
-        wx.showToast({ title:'行程有变化，请重新选餐', icon:'none' })
+        wx.showToast({ title:'行程有变化，请重新选择', icon:'none' })
       } else if (this.data.mealPicker) {
         this.setData({ 'mealPicker.saving': false, 'mealPicker.error': err.message || '保存失败，请重试' })
       }

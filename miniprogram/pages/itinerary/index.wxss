@@ -252,3 +252,8 @@
 .meal-photos{display:flex;gap:10rpx}
 .meal-photos image{width:32%;height:144rpx;border-radius:14rpx;margin:12rpx 0}
 .meal-card .meal-pick{background:var(--xj-primary);color:#fff;font-size:27rpx;border-radius:18rpx;width:100%;margin-top:16rpx}
+
+.distance-tabs{display:flex;gap:14rpx;margin:12rpx 0}
+.distance-tabs button{flex:1;background:var(--xj-primary-light,#edf5f0);color:var(--xj-primary);border-radius:18rpx;font-size:26rpx;line-height:78rpx;padding:0}
+.distance-tabs .chosen{background:var(--xj-primary);color:#fff}
+.distance-tabs button[disabled]{color:#939a99;background:#eee}

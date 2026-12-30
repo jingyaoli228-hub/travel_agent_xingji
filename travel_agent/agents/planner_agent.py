@@ -282,6 +282,18 @@ class PlannerAgent:
         current_location = "酒店"
         current_experience: Optional[dict] = None
         t = wake
+        def terminal_item(point, activity, clock, minutes, reason):
+            return ItineraryItem(time=clock,activity=activity,name=point.name,location=point.address or point.name,
+                place_id=point.place_id,latitude=point.latitude,longitude=point.longitude,
+                place_details_status="VERIFIED",source="transport",user_locked=True,
+                duration_minutes=minutes,reason=reason,transport="打车" if activity=="departure" else None)
+        if arriving and requirement.arrival_terminal:
+            point = requirement.arrival_terminal
+            buffer = 60 if point.mode=="飞机" else 30
+            items.append(terminal_item(point,"arrival",arriving,buffer,
+                f"{point.mode}到达 · {point.address} · 预留{buffer}分钟出站"))
+            current_location = f"{point.longitude},{point.latitude}"
+            current_experience = point.model_dump()
 
         if not arriving and t + 60 <= latest_return:
             items.append(
@@ -319,7 +331,10 @@ class PlannerAgent:
                 if evening_start >= deadline:
                     deferred.append((pool, e))
                     continue
-                route = _route(current_location, e["location"], transport_mode) if current_experience else {
+                from_terminal = bool(current_experience and current_experience.get("mode") in ("飞机","火车"))
+                destination = (f"{e['longitude']},{e['latitude']}" if from_terminal and e.get("longitude") is not None
+                               and e.get("latitude") is not None else e["location"])
+                route = _route(current_location, destination, "DRIVE" if from_terminal else transport_mode) if current_experience else {
                     "available": False, "duration_minutes": None, "schedule_buffer_minutes": 45,
                     "label": "住宿点待确认，路线待核实",
                 }
@@ -430,6 +445,33 @@ class PlannerAgent:
                 )
             )
 
+        if leaving and requirement.departure_terminal:
+            point = requirement.departure_terminal
+            reserve = 120 if point.mode == "飞机" else 45
+            deadline = max(0,_hhmm_to_minutes(leaving)-reserve)
+            travel = None
+            while items:
+                last = next((i for i in reversed(items) if i.latitude is not None and i.longitude is not None),None)
+                if not last:
+                    break
+                route = _route(f"{last.longitude},{last.latitude}",f"{point.longitude},{point.latitude}","DRIVE")
+                travel = route.get("duration_minutes")
+                if not travel:
+                    break
+                limit = min(latest_return,deadline-travel)
+                if _hhmm_to_minutes(items[-1].time)+items[-1].duration_minutes <= limit:
+                    latest_return = max(0,limit)
+                    break
+                if items[-1].user_locked or _matches_required({"name":items[-1].name or items[-1].location},requirement.requested_places or []):
+                    break
+                items.pop()
+                travel = None
+            end = terminal_item(point,"departure",_minutes_to_hhmm(deadline),reserve,
+                f"{point.mode} · {leaving}{'起飞' if point.mode=='飞机' else '发车'} · {point.address} · 提前{reserve}分钟到达")
+            end.transport_duration_minutes = travel
+            if items and travel and _hhmm_to_minutes(items[-1].time)+items[-1].duration_minutes+travel > deadline:
+                end.conflict_reason = "赶往站点时间不足，请提前出发或缩短游玩"
+            items.append(end)
         for item in items:
             if item.region is None:
                 item.region = region

@@ -39,9 +39,27 @@
     <view class="flow__sub">有票请填落地、到站和起飞、发车时间。还没订票可以填预计时间，不确定就按日常作息安排。</view>
     <view wx:for="{{legs}}" wx:key="label" class="requirement-card">
       <picker range="{{travelModes}}" value="{{item.mode}}" data-index="{{index}}" data-field="mode" bindchange="changeLeg"><view class="line-input">{{item.label}} · {{travelModes[item.mode]}} ▾</view></picker>
+      <view wx:if="{{item.mode===1 || item.mode===2}}">
+        <view wx:if="{{item.station}}" class="place-pick is-picked" data-index="{{index}}" bindtap="findStations">
+          <view class="place-pick__name">{{item.station.name}}　更换 ›</view>
+          <view class="place-pick__detail">{{item.station.address}}</view>
+        </view>
+        <block wx:else>
+          <view style="display:flex;align-items:center;gap:18rpx">
+            <input class="line-input" style="flex:1" value="{{item.keyword}}" placeholder="{{item.mode===1?'输入机场或航站楼':'输入具体火车站名'}}" data-index="{{index}}" bindinput="stationInput" confirm-type="search" bindconfirm="findStations"/>
+            <text style="padding:20rpx;color:var(--xj-primary)" data-index="{{index}}" bindtap="findStations">搜索</text>
+          </view>
+          <view class="place-pick__detail">{{item.stationBusy?'正在查询站点…':item.stationError || '请按票面名称选择站点'}}</view>
+          <scroll-view wx:if="{{item.stations.length}}" scroll-y style="height:280rpx">
+            <view wx:for="{{item.stations}}" wx:for-item="station" wx:for-index="row" wx:key="place_id" class="place-pick" data-index="{{index}}" data-row="{{row}}" bindtap="chooseStation">
+              <view class="place-pick__name">{{station.name}} ›</view><view class="place-pick__detail">{{station.address}}</view>
+            </view>
+          </scroll-view>
+        </block>
+      </view>
       <picker wx:if="{{item.mode}}" mode="time" value="{{item.time || '12:00'}}" data-field="time" data-index="{{index}}" bindchange="changeLeg"><view class="line-input">{{item.time || '点选当地时间'}} ›</view></picker>
     </view>
-    <view class="flow__sub">默认预留出站与赶车时间。飞机落地后 60 分钟、起飞前 180 分钟，火车到站后 30 分钟、发车前 90 分钟。预计时间直接作为游玩边界。</view>
+    <view class="flow__sub">落地后留 60 分钟、火车到站后留 30 分钟出站。返程按起飞前 120 分钟、发车前 45 分钟到站，另留交通时间。预计时间直接作为游玩边界。</view>
     <view class="section-title">预算档</view><view class="option-row"><view wx:for="{{hotelOptions}}" wx:key="value" class="style-option {{budgetTier===item.value?'is-selected':''}}" data-value="{{item.value}}" bindtap="chooseBudgetTier">{{item.label}}</view></view>
     <view class="self-select {{wantSelfSelect?'is-selected':''}}" bindtap="toggleSelfSelect">{{wantSelfSelect?'✓ ':''}}我想自己挑景点</view>
     <view wx:if="{{profileHint}}" class="profile-hint">{{profileHint}}</view>

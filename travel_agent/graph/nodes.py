@@ -128,12 +128,25 @@ def requirement_agent_node(state: AgentState) -> Dict[str, Any]:
     from travel_agent.place_policy import city_pair
     import re
     req = result.requirement
+    for leg_name in ("arrival","departure"):
+        setattr(req,leg_name+"_terminal",getattr(previous,leg_name+"_terminal",None))
     if user_message.startswith("请更新本次需求："):
         for label, field in (("首日到达", "arrival"), ("末日离开", "departure")):
             leg = re.search(label + r"：(飞机|火车|预计时间|暂不确定)([0-2]\d:[0-5]\d)?", user_message)
             if leg:
                 setattr(req, field + "_mode", leg[1])
                 setattr(req, field + "_time", leg[2])
+                setattr(req, field + "_terminal", None)
+                ref = re.search(label + r"站点：([A-Za-z0-9_-]+)", user_message)
+                if ref and leg[1] in ("飞机","火车"):
+                    from travel_agent.schemas.travel_requirement import TravelTerminal
+                    from travel_agent.api.workspace import workspace_service
+                    d = workspace_service.place_details(ref[1])
+                    kind = "airport" if leg[1]=="飞机" else "railway"
+                    if kind not in (d.get("types") or []) or d.get("latitude") is None or d.get("longitude") is None:
+                        raise ValueError("未能核实交通站点，请重新选择")
+                    setattr(req,field+"_terminal",TravelTerminal(place_id=ref[1],name=d["name"],
+                        address=d.get("address") or "",mode=leg[1],latitude=d["latitude"],longitude=d["longitude"]))
         for label, field in (("必去", "requested_places"), ("不想去", "excluded_places")):
             value = re.search(label + r"：([^；。]*)", user_message)
             if value:
@@ -884,6 +897,14 @@ def final_output_node(state: AgentState) -> Dict[str, Any]:
         f"约{research.transportation[0].duration_minutes}分钟"
     ] if research.transportation else []
 
+    if req.arrival_terminal or req.departure_terminal:
+        transport_suggestions = []
+        for day in itinerary.days:
+            points = [i for i in day.items if i.place_id]
+            for a,b in zip(points,points[1:]):
+                if a.activity=="arrival" or b.activity=="departure":
+                    duration = b.transport_duration_minutes
+                    transport_suggestions.append(f"{a.name} → {b.name} · " + (f"打车约{duration}分钟" if duration and "待核实" not in (b.transport or "") else "交通待核实"))
     plan = TravelPlan(
         overview=overview,
         itinerary=itinerary,

@@ -167,6 +167,15 @@ function autocompletePlaces(query, city, latitude, longitude, radiusMeters) {
   return request(`/api/places/autocomplete?${params.join('&')}`, { timeout: 30000 })
 }
 
+function selectTerminal(tripId,leg,placeId,version) {
+  return request('/api/trips/'+encodeURIComponent(tripId)+'/terminals',{method:'POST',timeout:120000,
+    data:{leg,place_id:placeId,plan_version:version,request_id:'station-'+Date.now()}})
+}
+
+function terminals(city, mode, keyword) {
+  return request(`/api/places/terminals?city=${encodeURIComponent(city)}&mode=${encodeURIComponent(mode)}&keyword=${encodeURIComponent(keyword || '')}`, {timeout:30000})
+}
+
 function discoverStaysDining(city, kind, tier, keyword) {
   if (localApi && localApi.discoverStaysDining) return localApi.discoverStaysDining(city, kind, tier, keyword)
   if (localApi) return Promise.resolve({ results: [] })
@@ -249,7 +258,7 @@ module.exports = {
   authenticate: getAccessToken,
   postChat, getResearchStatus, getXhsGuides, getXhsDirectStatus, startXhsDirect, verifyXhsDirect, searchXhsDirect, skipXhsDirect,
   prefetchResearch, getSession, getPlanningContext, getTripOverview, getTripDays, rollbackPatch,
-  autocompletePlaces, discoverStaysDining, selectHotel, selectRestaurant, mealOptions, previewInsert, applyPatch, reorderDay, previewReorder, setItemLock, deleteItem,
+  autocompletePlaces, terminals, selectTerminal, discoverStaysDining, selectHotel, selectRestaurant, mealOptions, previewInsert, applyPatch, reorderDay, previewReorder, setItemLock, deleteItem,
   listTrips, deleteTrip, copyTrip, getTripInsight, getPlaceGuide,
   parseXhs, storeXhs, listXhsImports, ensureDemo, isLocalMode: Boolean(localApi),
   demoTripId: localApi ? localApi.DEMO_TRIP_ID : ''

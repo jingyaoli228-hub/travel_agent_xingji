@@ -27,7 +27,7 @@ _TYPE_MAP = {
     "tourist_attraction": "110000", "museum": "140100", "art_gallery": "140400",
     "park": "110101", "restaurant": "050000", "cafe": "050500", "bar": "050600",
     "night_club": "080300", "shopping_mall": "060100", "clothing_store": "061200",
-    "lodging": "100000",
+    "lodging": "100000", "airport": "150100", "railway": "150200",
 }
 _logger = get_logger("travel_agent.tools.amap_places")
 _AMAP_MAX_REQUESTS_PER_SECOND = 2
@@ -91,9 +91,21 @@ def _address(poi: Dict[str, Any]) -> Optional[str]:
     return "".join(str(part) for part in parts if part) or None
 
 
+def terminal_kind(poi):
+    name = str(poi.get("name") or "")
+    code = str(poi.get("typecode") or "")
+    if code in ("150100","150104") and ("机场" in name or "航站楼" in name):
+        return "airport"
+    if code in ("150200","150210") and name.endswith("站"):
+        return "railway"
+    return None
+
+
 def _normalized_types(poi: Dict[str, Any], requested: Optional[str] = None) -> List[str]:
     labels = str(poi.get("type") or "")
     result = [requested] if requested else []
+    if not requested and terminal_kind(poi):
+        result.append(terminal_kind(poi))
     rules = (("餐饮", "restaurant"), ("咖啡", "cafe"), ("酒吧", "bar"),
              ("住宿", "lodging"), ("酒店", "lodging"), ("公园", "park"),
              ("博物馆", "museum"), ("购物", "shopping_mall"), ("风景名胜", "tourist_attraction"))
@@ -219,7 +231,9 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
     if error := _api_error(data):
         return [{"success": False, "error": error}]
     pois = [poi for poi in data.get("pois", []) if _region_matches(poi, location)]
-    if not pois and location and not center:
+    if place_type in ("airport","railway"):
+        pois = [p for p in pois if terminal_kind(p)==place_type]
+    if not pois and location and not center and place_type not in ("airport","railway"):
         return _nominatim_search(query, location, place_type, limit)
     results: List[Dict[str, Any]] = []
     for poi in pois[:limit]:
@@ -238,6 +252,8 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
         results[-1]["amap_category"] = str(poi.get("type") or "")
         if place_type == "restaurant":
             results[-1].update(dining_fields(poi))
+        if place_type == "lodging":
+            results[-1]["photos"] = dining_fields(poi)["photos"]
     return results
 
 

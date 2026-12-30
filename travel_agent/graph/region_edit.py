@@ -90,7 +90,7 @@ def edit(state, service, research, planner, req):
         return reply("未找到原行程中的凯里日程，请告诉我想把第几天改成郎德苗寨。原行程未改。")
     if len(affected)>1 and "贵阳" not in text and not any((d.city or "").startswith("贵阳") or any((x.region or "").startswith("贵阳") for x in d.items) for d in trip.days):
         return reply("凯里只保留一天后，其余日期想改去哪里？原行程未改。")
-    if any(x.user_locked and x.activity not in ("hotel","breakfast") and x.name!=target for d in affected for x in d.items):
+    if any(x.user_locked and x.activity not in ("hotel","breakfast","arrival","departure") and x.name!=target for d in affected for x in d.items):
         return reply("改动日期含已锁定的景点或餐厅，请先解锁再调整。原行程未改。")
     req.duration_days=len(trip.days)
     req.excluded_places=list(dict.fromkeys([*req.excluded_places,"千户苗寨"]))

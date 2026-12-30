@@ -65,6 +65,13 @@ test('T12: no research or draft before preference confirmation', async () => {
   change(1, 'mode', '2')
   change(1, 'time', '16:00')
   await page.confirmPreferences()
+  assert.equal(calls.length, 1)
+  for (const index of [0,1]) {
+    page.legPatch(index,{stations:[{place_id:'pid'+index,name:index?'杭州东站':'杭州萧山国际机场'}]})
+    page.chooseStation({currentTarget:{dataset:{index,row:0}}})
+  }
+  await page.confirmPreferences()
+  assert.match(calls[1].message, /首日到达站点：pid0.*末日离开站点：pid1/)
   assert.match(calls[1].message, /首日到达：飞机13:30.*末日离开：火车16:00/)
   assert.equal(calls.length, 3)
   assert.match(calls[1].message, /目的地：杭州.*天数：2天.*人数：2人.*住宿预算档：舒适/)
