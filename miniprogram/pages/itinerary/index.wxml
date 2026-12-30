@@ -24,6 +24,13 @@
 
   <view wx:if="{{!loading && !hasTrip}}" class="empty-panel" style="padding-top:{{navH}}px">
     <view wx:if="{{offlineNoCache}}" class="offline-empty"><view class="offline-empty__icon">OFF</view><view class="panel-title">网络不可用</view><view class="panel-sub">这台手机上还没有缓存过行程，联网后才能打开</view><xj-button type="primary" bind:tap="retryOnline">重试</xj-button></view>
+    <view wx:elif="{{loadError}}" class="offline-empty">
+      <view class="panel-title">暂时无法打开行程</view>
+      <view class="panel-sub">{{loadError}}</view>
+      <xj-button type="primary" bind:tap="retryOnline">重新加载</xj-button>
+      <xj-button type="secondary" bind:tap="onMyTrips">我的行程</xj-button>
+      <xj-button type="text" bind:tap="startPlanning">新建行程</xj-button>
+    </view>
     <xj-empty-state wx:else prompts="{{emptyPrompts}}" bind:prompt="onEmptyPrompt">
       <xj-button type="primary" block bind:tap="startPlanning">开始规划</xj-button>
     </xj-empty-state>
@@ -42,7 +49,8 @@
     </view>
 
     <view wx:if="{{conversationOpen}}" class="conversation">
-      <view class="panel-title">对话记录</view>
+      <view class="panel-title">调整这趟行程</view>
+      <view class="panel-sub" wx:if="{{!messages.length}}">说出想修改的天数、想去和不想去的地点。</view>
       <view class="panel-sub">{{title}} · 本行程</view>
       <view wx:for="{{messages}}" wx:key="index" class="message {{item.role==='user'?'is-user':'is-agent'}}">
         <text>{{item.content}}</text>

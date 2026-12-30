@@ -183,7 +183,7 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
         return [{"success": False, "error": "AMAP_WEB_SERVICE_KEY 未配置，无法调用高德地点搜索。"}]
     params: Dict[str, Any] = {
         "key": api_key, "keywords": query, "page_size": max(1, min(limit, 25)),
-        "show_fields": "business,photos", "city_limit": "true" if location else "false",
+        "show_fields": "business,photos,navi", "city_limit": "true" if location else "false",
     }
     if location:
         params["region"] = location
@@ -208,12 +208,16 @@ def search_places(query: str, location: Optional[str] = None, place_type: Option
         business = poi.get("business") or {}
         loc = _location(poi.get("location"))
         results.append(PlaceResult(
-            name=str(poi.get("name") or ""), place_id=str(poi.get("id") or ""), address=_address(poi),
+            name=str(poi.get("name") or ""), place_id=str(poi.get("id") or ""),
+            parent_place_id=(str(poi.get("parent") or "").strip() if str(poi.get("parent") or "").strip() not in ("", "[]", "0") else None),
+            address=_address(poi),
             rating=float(business.get("rating") or 0), user_rating_count=0, location=loc,
             types=_normalized_types(poi, place_type),
             price_level=str(business.get("cost") or "") or None,
             city=str(poi.get("cityname") or "") or None,
+            city_code=str(poi.get("citycode") or "") or None,
         ).model_dump())
+        results[-1]["amap_category"] = str(poi.get("type") or "")
     return results
 
 
@@ -266,7 +270,7 @@ def get_place_details(place_id: str) -> Dict[str, Any]:
     if not place_id:
         return {"success": False, "error": "place_id 不能为空。"}
     try:
-        response = _amap_get(_DETAILS_URL, {"key": api_key, "id": place_id, "show_fields": "business,photos"})
+        response = _amap_get(_DETAILS_URL, {"key": api_key, "id": place_id, "show_fields": "business,photos,navi"})
         response.raise_for_status()
         data = response.json()
     except requests.RequestException as exc:
@@ -280,7 +284,13 @@ def get_place_details(place_id: str) -> Dict[str, Any]:
         return {"success": False, "error": f"高德未找到 POI: {place_id}"}
     poi = pois[0]
     business = poi.get("business") or {}
-    loc = _location(poi.get("location"))
+    navi = poi.get("navi") or {}
+    center = _location(poi.get("location"))
+    entrance = _location(navi.get("entr_location"))
+    exit_point = _location(navi.get("exit_location"))
+    # For large-area attractions, route to the official entrance/navigation
+    # point when AMap supplies one; preserve the POI center for map display.
+    loc = entrance or center
     map_uri = None
     if loc:
         map_uri = f"https://uri.amap.com/marker?position={loc.lng},{loc.lat}&name={quote(str(poi.get('name') or ''))}&callnative=0"
@@ -289,6 +299,9 @@ def get_place_details(place_id: str) -> Dict[str, Any]:
         opening_hours=[business["opentime_week"]] if business.get("opentime_week") else [],
         rating=float(business.get("rating") or 0), reviews=[], price_level=str(business.get("cost") or "") or None,
         address=_address(poi), latitude=loc.lat if loc else None, longitude=loc.lng if loc else None,
+        center_latitude=center.lat if center else None, center_longitude=center.lng if center else None,
+        entrance_latitude=entrance.lat if entrance else None, entrance_longitude=entrance.lng if entrance else None,
+        exit_latitude=exit_point.lat if exit_point else None, exit_longitude=exit_point.lng if exit_point else None,
         types=_normalized_types(poi),
         primary_category=str(poi.get("type") or "").split("|")[0] or None,
         business_status=None, map_uri=map_uri, website_uri=None,

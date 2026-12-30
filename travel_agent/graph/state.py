@@ -20,6 +20,7 @@ class AgentState(TypedDict, total=False):
     session_id: str
     user_id: str
     conversation_history: Annotated[List[Dict[str, str]], operator.add]
+    edit_history_start: int
     user_message: str
 
     # -- requirement stage --

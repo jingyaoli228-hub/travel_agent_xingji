@@ -61,8 +61,8 @@ Page({
     ]
   },
 
-  onLoad() {
-    const tripId = tripIdFromStorage()
+  onLoad(options = {}) {
+    const tripId = options.tripId ? decodeURIComponent(options.tripId) : tripIdFromStorage()
     this.setData({ tripId, windowHeight:(wx.getWindowInfo ? wx.getWindowInfo() : wx.getSystemInfoSync()).windowHeight })
     this._networkHandler = status => this.onNetworkChange(status.isConnected)
     wx.onNetworkStatusChange(this._networkHandler)
@@ -103,6 +103,8 @@ Page({
     if (!options.silent) this.setData({ loading: true })
     try {
       const overview = await api.getTripOverview(tripId)
+      if (tripId !== this.data.tripId || (overview && overview.plan_version < this.data.planVersion)) return
+      if (!overview || !overview.days || !overview.days.length) throw new Error('这趟行程还没有可显示的日程')
       try { cache.saveTrip(overview) } catch (_) { wx.showToast({ title: '本地空间不足，当前在线行程仍可查看', icon: 'none' }) }
       this.applyOverview(overview, false)
       clearTimeout(this._routeRefreshTimer)
@@ -112,7 +114,7 @@ Page({
       } else if (!overview.routes_pending) this._routeRefreshCount = 0
     } catch (error) {
       if (error.statusCode === 404) {
-        this.setData({ loading: false, hasTrip: false, offlineNoCache: this.data.offline })
+        this.setData({ loading: false, hasTrip: false, loadError: '行程不存在或已删除', offlineNoCache: this.data.offline })
         return
       }
       const cached = cache.loadTrip(tripId)
@@ -121,7 +123,8 @@ Page({
         this.setData({ readOnly: true })
         this.applyOverview(cached, true)
       } else {
-        this.setData({ loading: false, hasTrip: false })
+        if (this.data.hasTrip) return
+        this.setData({ loading: false, hasTrip: false, loadError: error.message || '行程加载失败' })
         wx.showToast({ title: error.message || '行程加载失败', icon: 'none' })
       }
     }
@@ -147,7 +150,7 @@ Page({
     this._overview = overview
     this.setData({
       loading: false,
-      hasTrip: rawDays.length > 0,
+      hasTrip: rawDays.length > 0, loadError: '',
       title: overview.title || '行迹',
       subtitle: overview.subtitle || '',
       planVersion: overview.plan_version || 0,
@@ -158,7 +161,8 @@ Page({
       alerts: overview.alerts || [],
       days,
       currentDay,
-      messages: overview.conversation_history || [],
+      messages: this.data.sending ? this.data.messages :
+        (overview.edit_trip_id === this.data.tripId ? overview.conversation_history || [] : []),
       changes: overview.changes || [],
       latestDiff: Object.assign({ changed_items: [], warnings: [] }, latestDiff),
       cachedAt: fromCache && overview.cached_at ? this.formatCacheTime(overview.cached_at) : '',
@@ -259,11 +263,11 @@ Page({
     this.setData({
       currentDay: index, dayEntries: entries, daySummary: summary,
       markers, polyline, includePoints: mapPoints, latitude: center.latitude, longitude: center.longitude,
-      focusItem: null, conversationOpen: false, qualityOpen: false, scale: 11
+      focusItem: null, qualityOpen: false, scale: 11
     }, () => { if (this.data.offline || this.data.readOnly) setTimeout(() => this.drawOfflineRoute(), 30) })
   },
 
-  onDay(event) { this.renderDay(Number(event.detail.index)) },
+  onDay(event) { this.setData({conversationOpen:false}); this.renderDay(Number(event.detail.index)) },
   onLevel(event) { this.setData({ level: event.detail.level }) },
   onMarker(event) { this.focusById(this._markerToItem && this._markerToItem[event.detail.markerId]) },
   onCard(event) { this.focusById(event.detail.id) },
@@ -517,7 +521,8 @@ Page({
       const latestDiff = (result.data && result.data.latest_diff) || {}
       this.setData({
         latestDiff,
-        messages: this.data.messages.concat({ role: 'assistant', content: !changed && /^行程已更新/.test(result.response || '')
+        conversationOpen: true,
+        messages: messages.concat({ role: 'assistant', content: !changed && /^行程已更新/.test(result.response || '')
           ? '暂未看到行程变化，请刷新核对或指定要修改的日期和地点。' : result.response || '未收到修改结果，请刷新核对。' })
       })
       if (changed) this.selectComponent('#toast').show({ text: '已根据对话更新行程', payload: { undo: true } })

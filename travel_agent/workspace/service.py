@@ -56,7 +56,7 @@ class WorkspaceService:
     LUXURY_HOTELS = ("丽思卡尔顿", "瑞吉", "柏悦", "四季", "文华东方", "华尔道夫", "安缦", "瑰丽", "半岛", "宝格丽", "艾迪逊", "JW万豪", "W酒店")
     UPSCALE_HOTELS = LUXURY_HOTELS + ("万豪", "希尔顿", "凯悦", "洲际", "喜来登", "香格里拉", "康莱德", "威斯汀", "艾美", "君悦", "英迪格", "日航", "皇冠假日")
 
-    def discover_stays_and_dining(self, city: str, kind: str, tier: str = "mid", keyword: str = "") -> list[dict[str, Any]]:
+    def discover_stays_and_dining(self, city: str, kind: str, tier: str = "mid", keyword: str = "", *, report_failure: bool = False) -> list[dict[str, Any]]:
         if kind not in {"hotel", "restaurant"} or not city.strip():
             return []
         if kind == "hotel":
@@ -66,8 +66,19 @@ class WorkspaceService:
             terms, place_type = [keyword or "本地菜"], "restaurant"
         seen, candidates = set(), []
         for term in dict.fromkeys(terms):
-            rows = self._cache.get_or_set(f"discover:{kind}:{city}:{term}", self.POI_SEARCH_TTL,
-                lambda term=term: self.place_search_provider(query=term, location=city, place_type=place_type, limit=20))
+            def load_matches(term=term):
+                matches = self.place_search_provider(query=term, location=city, place_type=place_type, limit=20)
+                if matches and all(row.get("success") is False for row in matches):
+                    # Never cache a provider outage as a three-hour empty search.
+                    raise PlaceRejected("地点搜索服务暂不可用，请稍后重试")
+                return matches
+
+            try:
+                rows = self._cache.get_or_set(f"discover:{kind}:{city}:{term}", self.POI_SEARCH_TTL, load_matches)
+            except PlaceRejected:
+                if report_failure:
+                    raise
+                continue
             for row in rows:
                 name = str(row.get("name") or "")
                 place_id = row.get("place_id")
@@ -113,12 +124,16 @@ class WorkspaceService:
                 self._states[trip_id] = state
             return copy.deepcopy(state)
 
-    def apply_chat_plan(self, trip_id: str, days: list[dict[str, Any]]) -> WorkspaceState:
+    def apply_chat_plan(self, trip_id: str, days: list[dict[str, Any]], expected_version=None) -> WorkspaceState:
         with self._lock:
             try:
                 state = self.get(trip_id)
             except WorkspaceNotFound:
+                if expected_version is not None:
+                    raise
                 return self.seed(trip_id, days)
+            if expected_version is not None and state.plan_version != expected_version:
+                raise PlanVersionConflict("行程已变化，请刷新后重试")
             parsed = [DayPlan(**day) for day in days]
             for day in parsed:
                 day.day_id = day.day_id or f"day_{day.day_number}"

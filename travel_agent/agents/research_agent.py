@@ -437,7 +437,7 @@ class ResearchOrchestratorAgent:
     ) -> List[TravelExperience]:
         from travel_agent.place_policy import city_scope, permitted
         scope = city_scope(region)
-        if scope == "凯里市" and query == "西江千户苗寨":
+        if scope == "凯里市" and query in ("西江千户苗寨", "郎德苗寨景区"):
             scope = "雷山县"
         if scope:
             query = query.replace(f"{req.destination} {region}", scope)
@@ -448,7 +448,7 @@ class ResearchOrchestratorAgent:
                 "query": query,
                 "location": scope or req.destination,
                 "place_type": place_type,
-                "limit": limit + len(exclude_set),
+                "limit": min(25, limit * 2 + len(exclude_set)),
             },
             tool_name="amap_places.search_places",
         )
@@ -456,6 +456,10 @@ class ResearchOrchestratorAgent:
             _logger.warning("experience worker (%s) failed: %s", tag, raw[0].get("error"))
             return []
 
+        from travel_agent.place_policy import visit_score, landmark_rank
+        raw = [p for p in raw if visit_score(p, tag) >= 0]
+        raw.sort(key=lambda p: (p.get("name") != query, landmark_rank(p.get("name")),
+                                -visit_score(p, tag), -float(p.get("rating") or 0)))
         results: List[TravelExperience] = []
         for item in raw:
             name = item.get("name", "")
@@ -575,7 +579,7 @@ class ResearchOrchestratorAgent:
                     continue
                 if (item.type == "food" and current_food < food_target) or (item.type != "food" and current_non_food < non_food_target):
                     selected.append(item); selected_names.add(item.name)
-            return selected[:desired] if len(selected) >= min(desired, non_food_target + food_target) else experiences
+            return selected[:desired]
         except Exception as exc:  # noqa: BLE001 - full provider pool remains usable
             _logger.warning("candidate Agent curation failed, keeping deduped pool: %s", exc)
             return experiences
@@ -1254,7 +1258,7 @@ class ResearchOrchestratorAgent:
         from travel_agent.knowledge_base.guides import merge_evidence
         guide_evidence = merge_evidence(req.destination or "", web_notes + social_notes)
         niche_queries = [f"{req.destination} {row['name']}" for row in guide_evidence["niche_pois"][:3]]
-        niche_queries.append(f"{req.destination} 小众艺术街区")
+        niche_queries.append(f"{req.destination} 历史文化街区")
         niche_found: List[TravelExperience] = []
         known_names = {e.name for e in experiences}
         for query in niche_queries[:4]:
@@ -1464,8 +1468,10 @@ class ResearchOrchestratorAgent:
         city = research.destination_info.name if research.destination_info else ""
         rows = (select_main_candidates(research.experiences, city, research.niche_pois, required_names)
                 if curated and city in ("北京", "杭州") else [e.model_dump() for e in research.experiences])
+        from travel_agent.place_policy import visit_score
         for row in rows:
-            by_type.setdefault(row["type"], []).append(row)
+            if visit_score(row, row["type"]) >= 0:
+                by_type.setdefault(row["type"], []).append(row)
         return {"experiences": by_type}
 
     def build_summary_message(self, candidates: Dict[str, Dict[str, List[dict]]]) -> str:

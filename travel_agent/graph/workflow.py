@@ -53,6 +53,7 @@ from travel_agent.graph.nodes import (
     intent_interpreter_node,
     planner_node,
     post_plan_feedback_node,
+    region_edit_node,
     recommendation_node,
     region_confirmation_node,
     requirement_agent_node,
@@ -142,6 +143,8 @@ def build_graph():
     graph.add_node("strict_evaluation", strict_evaluation_node)
     graph.add_node("final_output", final_output_node)
     graph.add_node("post_plan_feedback", post_plan_feedback_node)
+    graph.add_node("region_edit", region_edit_node)
+    graph.add_edge("region_edit", "post_plan_feedback")
     graph.add_node("close_out", close_out_node)
     graph.add_node("intent_interpreter", intent_interpreter_node)
     graph.add_node("clarify_post_plan", clarify_post_plan_node)
@@ -224,7 +227,7 @@ def build_graph():
     graph.add_conditional_edges(
         "post_plan_feedback",
         route_after_post_plan_feedback,
-        {"close_out": "close_out", "intent_interpreter": "intent_interpreter"},
+        {"close_out": "close_out", "intent_interpreter": "intent_interpreter", "region_edit": "region_edit"},
     )
     graph.add_edge("close_out", "post_plan_feedback")
     graph.add_conditional_edges(

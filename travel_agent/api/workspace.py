@@ -64,7 +64,7 @@ def place_guide(place_id: str) -> dict[str, Any]:
     return {"details": details, "source": details.get("source") or "amap_places", "visitor_notes": notes}
 
 
-def _ensure_workspace(trip_id: str):
+def _ensure_workspace(trip_id: str, values=None):
     from travel_agent.persistence import database
     user_id = database.current_user_id()
     if database.enabled() and user_id and not database.owns_session(trip_id, user_id):
@@ -72,11 +72,10 @@ def _ensure_workspace(trip_id: str):
     try:
         return workspace_service.get(trip_id)
     except WorkspaceNotFound:
-        graph = get_compiled_graph()
-        snapshot = graph.get_state({"configurable": {"thread_id": trip_id}})
-        values = snapshot.values if snapshot else {}
+        if values is None:
+            values = _snapshot_values(trip_id)
         itinerary = values.get("itinerary") or (values.get("final_plan") or {}).get("itinerary")
-        if not itinerary:
+        if not itinerary or not itinerary.get("days"):
             raise HTTPException(404, detail="TRIP_NOT_FOUND")
         return workspace_service.seed(trip_id, itinerary.get("days") or [])
 
@@ -150,14 +149,23 @@ def list_trips(user_id: str) -> dict[str, Any]:
         ids = workspace_service.list_trip_ids()
         updated = {}
     trips = []
+    pending = []
     for trip_id in ids:
         if database.enabled() and not database.owns_session(trip_id, user_id):
             continue
-        try:
-            state = _ensure_workspace(trip_id)
-        except HTTPException:
-            continue
         values = _snapshot_values(trip_id)
+        try:
+            state = _ensure_workspace(trip_id, values)
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            state = None
+        if not state or not state.days:
+            req = values.get("travel_requirement") or {}
+            if values.get("stage") in {"selection", "researching", "research", "planning", "confirmation", "clarification", "region_confirmation"} and req.get("destination"):
+                pending.append({"trip_id": trip_id, "city": req["destination"], "days": req.get("duration_days"),
+                                "updated_at": updated.get(trip_id, "")})
+            continue
         review = values.get("review_report") or {}
         score = float(review.get("score") or 0)
         review_passed = bool(review.get("passed"))
@@ -175,7 +183,7 @@ def list_trips(user_id: str) -> dict[str, Any]:
         })
     trips.sort(key=lambda row: row["updated_at"], reverse=True)
     trips.sort(key=lambda row: (0 if row["ongoing"] else 1, {"confirmed": 0, "draft": 1, "traveled": 2}[row["status"]]))
-    return {"trips": trips}
+    return {"trips": trips, "pending": pending}
 
 
 @router.delete("/trips/{trip_id}")
@@ -431,7 +439,9 @@ def get_trip_overview(trip_id: str, background_tasks: BackgroundTasks) -> dict[s
         "route_segments_by_day": route_segments_by_day,
         "routes_pending": routes_pending,
         "alerts": alerts,
-        "conversation_history": values.get("conversation_history") or [],
+        "edit_trip_id": trip_id,
+        "conversation_history": (values.get("conversation_history") or [])[values["edit_history_start"]:]
+        if isinstance(values.get("edit_history_start"), int) and values.get("session_id")==trip_id else [],
         "latest_diff": values.get("latest_diff") or {},
         "changes": [
             {
@@ -464,7 +474,11 @@ def autocomplete(q: str, city: str, latitude: Optional[float] = None, longitude:
 def stays_dining(city: str, kind: str, tier: str = "mid", keyword: str = "") -> dict[str, Any]:
     if kind not in {"hotel", "restaurant"} or tier not in {"budget", "mid", "upscale", "luxury"}:
         raise HTTPException(422, detail="INVALID_DISCOVERY_FILTER")
-    return {"results": workspace_service.discover_stays_and_dining(city, kind, tier, keyword), "city": city}
+    try:
+        results = workspace_service.discover_stays_and_dining(city, kind, tier, keyword, report_failure=True)
+    except PlaceRejected as exc:
+        raise HTTPException(503, detail=str(exc)) from exc
+    return {"results": results, "city": city}
 
 
 @router.get("/places/{place_id}")

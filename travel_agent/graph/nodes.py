@@ -974,16 +974,26 @@ def post_plan_feedback_node(state: AgentState) -> Dict[str, Any]:
     very first arrival here (immediately after final_output) never executes
     this body at all -- the API layer sees final_output's own state. Only a
     *resumed* call (a new message arrived) actually runs it."""
-    return {"current_node": "post_plan_feedback", "stage": "post_plan_feedback"}
+    return {"current_node": "post_plan_feedback", "stage": "post_plan_feedback",
+            "edit_history_start": state.get("edit_history_start", max(0, len(state.get("conversation_history", []))-1))}
 
 
 def route_after_post_plan_feedback(state: AgentState) -> str:
+    from travel_agent.graph.region_edit import parse_edit
+    if parse_edit(state):
+        return "region_edit"
     message = (state.get("user_message") or "").strip()
     if any(w in message for w in STOP_WORDS):
         return "close_out"
     if _routing_pattern_parser.parse(message).is_confirm:
         return "close_out"
     return "intent_interpreter"
+
+
+def region_edit_node(state: AgentState) -> Dict[str, Any]:
+    from travel_agent.graph.region_edit import edit
+    from travel_agent.api.workspace import workspace_service
+    return edit(state, workspace_service, _research_agent, _planner_agent, _req_from_state(state))
 
 
 def close_out_node(state: AgentState) -> Dict[str, Any]:
